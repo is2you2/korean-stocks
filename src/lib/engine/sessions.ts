@@ -1,0 +1,107 @@
+import { Economy } from './economy.ts';
+import { createMarket } from './market.ts';
+import { MarginAccount } from './risk.ts';
+import { defaults, type Phase } from './simulation.ts';
+
+export const durations = { 장전:30, 장중:240, 시간외:30, 장후:60 };
+export const phases = Object.keys(durations) as Phase[];
+export const hz = 5;
+export function validDuration(n:number) {
+	return Number.isSafeInteger(n) && n>=1 && n<=3600;
+}
+
+export const cashTarget=100_000_000;
+const firstDay=420; // March 1, year 2. The preceding six months use simulated trades.
+const seasonDays=90;
+const seasons=['봄','여름','가을','겨울'];
+export function createSessionGame(seed=defaults.seed, settings=durations, limit=0) {
+	let finished=false, won=false;
+	if (!Number.isSafeInteger(limit) || limit<0) throw Error('Invalid session limit');
+	const seconds={...settings};
+	if (phases.some(key=>!validDuration(seconds[key]))) throw Error('Invalid session duration');
+	const economy=new Economy(seed);
+	const wallet={cash:defaults.playerCash,reservedCash:0};
+	const instruments=createMarket(0,seed,wallet);
+	const margin=new MarginAccount(wallet,instruments,true);
+	let state=economy.snapshot();
+	let session=1, elapsed=0;
+	let phase:Phase='장전';
+	function advanceTo(day:number) {
+		if (state.day===day) return;
+		for (let d=state.day;d<day;d++) economy.advanceDay();
+		state=economy.snapshot();
+	}
+	for(const {sim,depth} of instruments) sim.seedHistory(depth>=30 ? 3 : depth>=15 ? 2 : 1,firstDay-180);
+	const warmup=600;
+	for(let tick=0;tick<warmup;tick++) {
+		advanceTo(firstDay-180+Math.floor(180*tick/warmup));
+		const time={phase:'장중' as const,progress:tick/warmup,day:state.day};
+		instruments.forEach(({sim},i)=>sim.step(state.companies[i],time));
+	}
+
+	const startDay=()=>firstDay+(session-1)*seasonDays;
+	function finish() {
+		finished=true;
+		for (const item of instruments) {
+			item.sim.cancelOrders();
+			item.sim.setLocked(true);
+		}
+	}
+	function claim() {
+		if(finished || wallet.cash<cashTarget || margin.snapshot().debt ||
+			instruments.some(({sim})=> {
+				const {position}=sim.summary();
+				return position.shares || position.orders.length;
+			})) return false;
+		won=true;
+		finish();
+		return true;
+	}
+
+	function prepare() {
+		advanceTo(startDay());
+		instruments.forEach((item,i)=>{
+			item.opening=item.sim.summary().price;
+			item.sim.beginPre(state.companies[i]);
+		});
+	}
+	prepare();
+
+	function step() {
+		if (finished) return;
+		if (++elapsed>=seconds[phase]*hz) {
+			if (phase==='장후' && limit===session) {
+				advanceTo(startDay()+seasonDays-1);
+				if(!claim()) finish();
+				return;
+			}
+			elapsed=0;
+			phase=phases[(phases.indexOf(phase)+1)%phases.length];
+			if (phase==='장전') {
+				session++;
+				prepare();
+			}
+			if (phase==='시간외') {
+				for(const {coin,sim} of instruments) if(coin) sim.cancelOrders(true);
+			}
+		}
+		const progress=elapsed/(seconds[phase]*hz);
+		const days=phase==='장전'?0:phase==='장중'?Math.floor(85*progress)
+			:phase==='시간외'?85+Math.floor(2*progress):87+Math.floor(3*progress);
+		advanceTo(startDay()+days);
+		// Settle due loans before admitting overnight orders. Stocks may be sold
+		// only after fresh opening quotes have been established.
+		const period=phase==='장전'?session-1:session;
+		margin.check(period,phase==='장중' && elapsed>0,phase==='장중' && !elapsed);
+		const time={phase,progress,day:state.day};
+		instruments.forEach(({sim},i)=>sim.step(state.companies[i],time));
+		margin.check(period,phase==='장중');
+	}
+	function snapshot() {
+		return { finished,won,season:seasons[(session-1)%4],session,phase,open:phase==='장중',remaining:Math.ceil(seconds[phase]-elapsed/hz),
+			fraction:elapsed/(seconds[phase]*hz),day:state.day,news:state.news,
+			companies:state.companies.map(({outlook,sentiment,pressure,attention,confusion,...financials})=>financials) };
+	}
+	return { instruments,claim,step,snapshot,risk:()=>margin.snapshot(),repay:()=>finished?0:margin.repay(),
+		marginBuy:(index:number,quantity:number,requestId:string)=>margin.buy(index,quantity,requestId,session,phase==='장중') };
+}

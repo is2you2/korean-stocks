@@ -1,2 +1,944 @@
-<h1>Welcome to SvelteKit</h1>
-<p>Visit <a href="https://svelte.dev/docs/kit">svelte.dev/docs/kit</a> to read the documentation</p>
+<script lang="ts">
+	import { onMount, tick } from 'svelte';
+	import PriceChart from '#lib/PriceChart.svelte';
+	import { tickSize, nextPrice } from '#lib/engine/tick.ts';
+	import { rules } from '#lib/engine/risk.ts';
+	import { cashTarget, createSessionGame, durations, phases, validDuration } from '#lib/engine/sessions.ts';
+	import { periods, type Period } from '#lib/engine/history.ts';
+	import { dateLabel } from '#lib/engine/economy.ts';
+	import type { Side } from '#lib/engine/exchange.ts';
+
+	let game = createSessionGame(42);
+	let sessionLimit = $state(0);
+	let lengths = $state({...durations});
+	let period = $state<Period>('일');
+	let badTime = $derived(phases.some(key=>!validDuration(lengths[key])));
+	let total = $derived(phases.reduce((sum,key)=>sum+lengths[key],0));
+	const age = (ticks:number) => ticks<5 ? '방금' : ticks<300 ? Math.floor(ticks/5)+'초 전' : Math.floor(ticks/300)+'분 전';
+	let risk = $state.raw(game.risk());
+	let dayOnly = $state(false);
+	let hiddenAverages = $state<number[]>([]);
+	const time = (minute:number) => String(Math.floor(minute/60)).padStart(2,'0')+':'+String(minute%60).padStart(2,'0');
+	let seed = $state(42);
+	let customSeed = $state<number | undefined>();
+	let invalidSeed = $derived(customSeed !== undefined && (!Number.isInteger(customSeed) || customSeed < 0 || customSeed > 4294967295));
+	let listings = $state.raw(game.instruments);
+	let economy = $state.raw(game.snapshot());
+	let related = $state(false);
+	let index = $state(0);
+	let listing = $derived(listings[index]);
+	let fixed = $derived(!listing.coin && economy.phase==='시간외');
+	let closing = $derived(!listing.coin && !economy.open && !fixed);
+	let financials = $derived(economy.companies[index]);
+	let headlines = $derived(economy.news.filter(event => !related || event.targets.includes(listing.id)));
+	let sim = $derived(listing.sim);
+	let unit = $derived(listing.coin ? '개' : '주');
+	const increment = (value: number) => listing.coin ? 1 : tickSize(value);
+	const movePrice = (value: number, direction: 1 | -1) =>
+		listing.coin ? Math.max(1, value + direction) : nextPrice(value, direction);
+	let market = $state.raw(game.instruments[0].sim.snapshot());
+	const summarize = () => listings.map(item => item.sim.summary());
+	let quotes = $state.raw(summarize());
+	let manager = $state<HTMLDialogElement>();
+	let showHistory = $state(false);
+	let notice = $state('');
+	let revision = $derived(quotes.reduce((total, quote) => total + quote.revision, 0));
+	function collectOrders() {
+		return listings.flatMap((item, i) => item.sim.orderHistory().map(order => ({
+			...order, i, name: item.name, unit: item.coin ? '개' : '주'
+		}))).sort((a, b) => b.tick - a.tick || b.id - a.id);
+	}
+	let orders = $derived(revision ? collectOrders() : []);
+	let pending = $derived(orders.filter(order => order.status === 'open'));
+	function manageOrders() {
+		showHistory = !pending.length;
+		notice = '';
+		manager?.showModal();
+	}
+	let picker = $state<HTMLDialogElement>();
+	let browsing = $state(false);
+	let filter = $state('전체');
+	let query = $state('');
+	const sectors = [...new Set(game.instruments.map(item => item.sector))];
+	const filters = ['전체', '관심', '보유', '미체결'];
+	const coinCount = game.instruments.filter(item=>item.coin).length;
+	let sector = $state('');
+	let watchSector = $state('');
+	let watchQuery = $state('');
+	let sortBy = $state('기본순');
+
+	function refresh() {
+		risk = game.risk();
+		market = sim.snapshot(period);
+		quotes = summarize();
+		if (!market.player.shares) reviewingSale = false;
+	}
+
+	function choose(i: number) {
+		if (i !== index) {
+			reviewingSale = false;
+			index = i;
+			dayOnly = false;
+			refresh();
+			price = quotes[i].price;
+			quantity = 1;
+			selectedQuote = null;
+			orderType = '지정가';
+			side = 'buy';
+			message = '';
+		}
+		if (picker?.open && filter === '미체결') tab = '주문';
+		picker?.close();
+		window.scrollTo(0, 0);
+	}
+	let account = $derived(market.player);
+	let available = $derived(account.cash - account.reservedCash);
+	let sellable = $derived(account.shares - account.reservedShares);
+	let favorites = $state<string[]>([]);
+	let favorite = $derived(favorites.includes(listing.id));
+	const favoriteKey = (id: string) => 'korean-stocks:favorite:' + id;
+	function loadMarket(nextSeed:number) {
+		seed = nextSeed;
+		game = createSessionGame(seed, lengths,sessionLimit);
+		listings = game.instruments;
+		economy = game.snapshot();
+		index = 0;
+		price = listings[0].opening;
+		refresh();
+	}
+	const randomSeed = () => crypto.getRandomValues(new Uint32Array(1))[0];
+	function startGame() {
+		if (started) {
+			phase = 'playing';
+			return;
+		}
+		if (invalidSeed || badTime) return;
+		if (sessionLimit || (customSeed ?? seed) !== seed || phases.some(key=>lengths[key]!==durations[key])) loadMarket(customSeed ?? seed);
+		started = true;
+		phase = 'playing';
+		window.scrollTo(0,0);
+	}
+	onMount(() => {
+		loadMarket(randomSeed());
+		try { favorites = listings.filter(item => localStorage.getItem(favoriteKey(item.id)) === 'true').map(item => item.id); }
+		catch { /* Storage may be unavailable inside an iframe. */ }
+	});
+	function toggleFavorite() {
+		const id = listing.id;
+		const added = !favorite;
+		favorites = added ? [...favorites,id] : favorites.filter(key => key !== id);
+		try { localStorage.setItem(favoriteKey(id), String(added)); }
+		catch { message = '관심 종목은 이번 세션에서만 유지됩니다.'; }
+	}
+	let results = $derived(listings.map((item,i)=>({...item,i})).filter(item => {
+		const position = quotes[item.i].position;
+		return (!sector || item.sector===sector) && item.name.includes(query.trim()) && (filter==='전체' || filter===item.sector ||
+			(filter==='관심' && favorites.includes(item.id)) || (filter==='보유' && position.shares>0) ||
+			(filter==='미체결' && position.orders.length>0));
+	}));
+
+	let onlyFavorites = $state(false);
+	let watchRows = $derived.by(()=>{
+		const rows = listings.map((item,i)=>({
+			...item,i,price:quotes[i].price,volume:quotes[i].volume,
+			change:(quotes[i].price/item.opening-1)*100
+		})).filter(item=>(!onlyFavorites || favorites.includes(item.id)) &&
+			(!watchSector || watchSector===item.sector) && item.name.includes(watchQuery.trim()));
+		if (sortBy==='상승률순') rows.sort((a,b)=>b.change-a.change);
+		if (sortBy==='하락률순') rows.sort((a,b)=>a.change-b.change);
+		if (sortBy==='거래량순') rows.sort((a,b)=>b.volume-a.volume);
+		return rows;
+	});
+	let portfolio = $state<HTMLDialogElement>();
+	let sellPanel = $state<HTMLElement>();
+	let reviewingSale = $state(false);
+	let holdings = $derived(quotes.flatMap(({price,position},i) => {
+		if (!position.shares) return [];
+		const {shares,averagePrice,reservedShares} = position;
+		return [{i,price,shares,averagePrice,available:shares-reservedShares,
+			value:price*shares,profit:(price-averagePrice)*shares,rate:(price/averagePrice-1)*100}];
+	}));
+	const signed = (n:number) => (n>0?'+':'')+won(n);
+	function chartFor(id: string) {
+		const i = listings.findIndex(item=>item.id===id);
+		if (i<0) return;
+		choose(i);
+		switchTab('차트');
+	}
+	async function sellHolding(i:number) {
+		portfolio?.close();
+		choose(i);
+		selectedQuote = null;
+		orderType = '지정가';
+		quantity = 1;
+		message = sellable ? listing.name+' 매도 · 수량을 확인하세요.' : '매도 가능한 잔량이 없습니다.';
+		prepareOrder('sell');
+		reviewingSale = true;
+		await tick();
+		if (sellPanel?.offsetWidth) sellPanel.scrollIntoView({block:'center'});
+	}
+
+	const tabs = ['차트', '호가', '주문', '뉴스', '종목'] as const;
+	let tab = $state<typeof tabs[number]>('차트');
+	let side = $state<Side>('buy');
+	let selectedQuote = $state<number | null>(null);
+
+	function switchTab(next: typeof tabs[number]) {
+		tab = next;
+		window.scrollTo(0, 0);
+	}
+
+	function prepareOrder(direction: Side) {
+		reviewingSale = false;
+		side = direction;
+		if (limit) price = selectedQuote ?? market.lastPrice ?? price;
+		selectedQuote = null;
+		switchTab('주문');
+	}
+
+	let quantity = $state(1);
+	let price = $state(game.instruments[0].opening);
+	let orderType = $state<'지정가'|'조건부지정가'|'시장가'>('지정가');
+	let limit = $derived(orderType!=='시장가');
+	let atClose = $derived(orderType==='조건부지정가' && !fixed && !listing.coin);
+	let sales = $derived.by(()=>{
+		const levels=new Map<number,number>();
+		for (const {side,price,remaining} of account.orders) {
+			if(side==='sell' && price>0) levels.set(price,(levels.get(price)??0)+remaining);
+		}
+		return [...levels].sort(([a],[b])=>a-b);
+	});
+	let phase = $state<'menu' | 'playing'>('menu');
+	let started = $state(false);
+	let finished = $derived(economy.finished);
+	let invalid = $derived(!fixed && limit && (!Number.isSafeInteger(price) || price < 1 || price % increment(price) !== 0));
+	let paused = $state(false);
+	let message = $state('');
+	let serial = 0;
+	const won = (n:number) => n.toLocaleString('ko-KR');
+
+	$effect(() => {
+		if (phase === 'menu' || finished) return;
+		let last = performance.now(), elapsed = 0;
+		const timer = setInterval(() => {
+			const now = performance.now();
+			if (!paused && !document.hidden) {
+				elapsed += now - last;
+				let count = 0;
+				while (elapsed >= 200 && count < 5) {
+					game.step();
+					elapsed -= 200;
+					count++;
+				}
+				if (count) {
+					const next = game.snapshot();
+					if (next.phase!==economy.phase) {
+						message='';
+						selectedQuote=null;
+						if (!listing.coin && next.phase==='장후') {
+							orderType='지정가';
+							price=sim.summary().price;
+						}
+					}
+					if (next.session !== economy.session) listings = game.instruments.map(item => ({ ...item }));
+					economy = next;
+					refresh();
+				}
+			}
+			last = now;
+		}, 50);
+		return () => clearInterval(timer);
+	});
+
+	function submit(side: Side, mode: 'normal'|'margin' = 'normal') {
+		if (finished || paused || risk.liquidating) return;
+		const requestId = String(++serial);
+		const instructions = { atClose, dayOnly:limit && !atClose && dayOnly };
+		const result = mode==='margin' ? game.marginBuy(index,quantity,requestId)
+			: sim.order(fixed ? {requestId,side,quantity,type:'limit',limitPrice:market.closePrice}
+				: limit ? {requestId,side,quantity,type:'limit',limitPrice:price}
+				: {requestId,side,quantity,type:'market',maxSpend:available}, instructions);
+		refresh();
+		const filled = result.trades.reduce((sum,t)=>sum+t.quantity,0);
+		const action = side === 'buy' ? '매수' : '매도';
+		if (closing && result.status === 'open') {
+			message='다음 개장 예약 · '+action+' '+won(quantity)+unit;
+		} else if (result.status === 'open') {
+			const partial = filled ? won(filled) + unit + ' 부분 체결 · ' : '';
+			message = partial + action + ' 예약 접수 · ' + won(fixed?market.closePrice:price) + '원 × ' + won(result.remaining!) + unit;
+		} else if (result.status === 'rejected') {
+			message = result.reason ?? '주문 거절';
+		} else {
+			message = action + ' ' + won(filled) + unit + ' 체결' +
+				(result.remaining ? ' · ' + won(result.remaining) + unit + ' 취소' : '') +
+				(result.reason ? ' · ' + result.reason : '');
+		}
+	}
+	function cancel(orderId: number, i = index) {
+		const item = listings[i];
+		const result = item.sim.order({requestId:String(++serial),type:'cancel',orderId});
+		notice = item.name + ' · ' + (result.reason ?? '미체결 잔량을 취소했습니다.');
+		if (i === index) message = notice;
+		refresh();
+	}
+	let bars = $derived(market.candles.slice(-21));
+	let high = $derived(Math.max(...bars.map(b=>b.high))+2);
+	let low = $derived(Math.min(...bars.map(b=>b.low))-2);
+	const y = (value:number) => 250*(high-value)/(high-low)+10;
+</script>
+
+<svelte:head><title>가상 거래소 · {listing.name}</title></svelte:head>
+<main>
+	{#if phase === 'menu'}
+		<section class="menu">
+			<small>메인 메뉴</small>
+			<h1>가상 거래소</h1>
+			<svg viewBox="0 0 420 270" aria-hidden="true">
+				{#each bars as bar,i}
+					<g stroke={bar.close>=bar.open?'var(--candle-up)':'var(--candle-down)'}>
+						<line x1={i*20+10} x2={i*20+10} y1={y(bar.high)} y2={y(bar.low)}/>
+						<line stroke-width="10" x1={i*20+10} x2={i*20+10} y1={y(Math.max(bar.open,bar.close))} y2={y(Math.min(bar.open,bar.close))+1}/>
+					</g>
+				{/each}
+			</svg>
+			<p>주식 {listings.length-coinCount}종 · 코인 {coinCount}종 · {!started ? '시작 자금' : '보유 현금'} {won(account.cash)}원</p>
+			<p>목표 순현금 1억 원 · 보유 자산 매도와 채무 상환 후 달성</p>
+			{#if !started}
+				<select aria-label="경기 길이" bind:value={sessionLimit}>
+					<option value={0}>자유 시장 · 무제한</option>
+					{#each [1,2,3,4,5,10] as n}
+						<option value={n}>{n}회 · {n*3}개월 {badTime?'':'· '+time(total*n)}</option>
+					{/each}
+				</select>
+				<details class="settings">
+					<summary>거래 시간 설정 · 계절당 {badTime?'—':time(total)}</summary>
+					<div class="durations">
+						{#each phases as key}
+							<label>{key} (초)<input type="number" min="1" max="3600" bind:value={lengths[key]}/></label>
+						{/each}
+					</div>
+					{#if badTime}<p>각 구간에 1~3600 사이의 정수를 입력하세요.</p>{/if}
+					<button onclick={()=>lengths={...durations}}>기본 시간 복원</button>
+				</details>
+				<details>
+					<summary>경기 시드 설정</summary>
+					<label>재현할 시드 (선택)
+						<input type="number" min="0" max="4294967295" placeholder="무작위" bind:value={customSeed}/>
+					</label>
+					{#if invalidSeed}<p>0부터 4294967295까지 정수를 입력하세요.</p>{/if}
+				</details>
+			{:else}
+				<small>경기 시드 {seed}</small>
+			{/if}
+			<button class="sell" disabled={invalidSeed || badTime} onclick={startGame}>
+				싱글플레이 · {!started ? '게임 시작' : '이어하기'}
+			</button>
+			{#if started}
+				<button onclick={()=>{if (window.confirm('현재 경기와 거래 내역을 지우고 새 경기를 준비할까요?')) window.location.reload()}}>새 경기 준비</button>
+			{/if}
+			<button disabled>멀티플레이 · 준비 중</button>
+			<p>{!started ? '장전 예약부터 시작합니다. 한 세션은 한 계절, 가상 3개월입니다.' : '메인 메뉴에서는 시장이 멈춥니다.'}</p>
+		</section>
+	{:else}
+	<div>
+	<header><strong>가상 거래소</strong>
+		<button aria-haspopup="dialog" onclick={()=>portfolio?.showModal()}>보유 종목</button>
+		<button class="manage" aria-haspopup="dialog" onclick={manageOrders}>주문 관리 <strong>{pending.length}</strong></button>
+		{#if !finished}<button onclick={()=>paused=!paused}>{paused?'시장 재개':'시장 일시정지'}</button>{/if}
+		<button onclick={()=>phase='menu'}>메인 메뉴</button>
+	</header>
+	{#if finished}
+		<section class="session">
+			<strong>{economy.won?'목표 달성':'경기 종료'} · {economy.session}회</strong>
+			<h2>평가 순자산 {won(risk.equity)}원</h2>
+			<p>현금 {won(account.cash)}원 · 보유 평가액 {won(risk.equity-account.cash+risk.debt)}원 · 채무 {won(risk.debt)}원</p>
+			<small>마지막 체결가 기준 · 미체결 주문 취소 완료</small>
+		</section>
+	{:else}
+	<div class="session">
+		<div class="pair">
+			<strong>제{economy.session}회{sessionLimit?'/'+sessionLimit:''} · {dateLabel(economy.day)} · {economy.season}</strong>
+			<strong>{paused?'정지':economy.phase} {time(economy.remaining)}</strong>
+		</div>
+		<div class="goal">
+			<span>순현금 {won(account.cash-risk.debt)}원 / 목표 1억 원</span>
+			<progress aria-label="순현금 목표" max={cashTarget} value={Math.max(0,account.cash-risk.debt)}></progress>
+			{#if account.cash-risk.debt>=cashTarget}
+				{#if holdings.length || pending.length || risk.debt}
+					<small>보유 자산 매도, 예약 취소, 채무 상환 후 목표를 확정하세요.</small>
+				{:else}
+					<button onclick={()=>{game.claim();economy=game.snapshot();refresh()}}>목표 달성 확정</button>
+				{/if}
+			{/if}
+		</div>
+		<div class="timeline">
+			{#each phases as key,i}
+				<div class:current={key===economy.phase}>
+					{key}
+					<div style:width={(i<phases.indexOf(economy.phase)?100:key===economy.phase?economy.fraction*100:0)+'%'}></div>
+				</div>
+			{/each}
+		</div>
+		<small>{listing.coin?'코인 24시간 거래 · 주식 휴장 중 참여 증가':economy.phase==='장전'?'개장 주문 접수 중 · 시가에 일괄 체결':fixed?'시간외 종가 거래 · 잔량은 종료 시 취소':closing?'다음 장 주문 접수 중 · 실적과 뉴스를 확인하세요.':'정규장 · 실시간 거래'}</small>
+	</div>
+	{/if}
+	{#if risk.debt || risk.note}
+		<p class="risk" role="status">{risk.note} · 채무 {won(risk.debt)}원
+			{#if risk.debt} · 제{risk.due}회 개장 시 상환
+				<button disabled={finished || paused || !available} onclick={()=>{game.repay();refresh()}}>가용 현금으로 상환</button>
+			{/if}
+		</p>
+	{/if}
+	<div class="instrument">
+			<button class="pick" aria-haspopup="dialog" onclick={()=>{filter='전체';sector='';query='';browsing=true;picker?.showModal()}}>{listing.name} ▾</button>
+			<b aria-label="현재가">{won(market.lastPrice ?? 0)}원</b>
+				<button class="favorite" aria-pressed={favorite} onclick={toggleFavorite}>
+					{favorite ? '★ 관심 종목 해제' : '☆ 관심 종목 추가'}
+				</button>
+	</div>
+	<div class="stats">
+		{#if market.sidecar}
+			<strong class="halt" role="status">{market.sidecar.side==='buy'?'매수':'매도'} 사이드카 · 신규 주문 제한 {market.sidecar.remaining}초</strong>
+		{/if}
+		<span>직전 종가 {won(listing.opening)}원</span>
+		{#if market.sessionOpen}<span>시가 {won(market.sessionOpen)}원</span>{/if}
+		<span>거래량 {won(quotes[index].volume)}{unit}</span>
+		<span>마지막 체결 {age(quotes[index].elapsedTicks)}</span>
+	</div>
+	<dialog bind:this={portfolio} aria-label="보유 종목">
+		<div class="pair"><strong>보유 종목 {holdings.length}개</strong><button class="close" onclick={()=>portfolio?.close()}>닫기</button></div>
+		<p>평가금액 {won(holdings.reduce((total,h)=>total+h.value,0))}원</p>
+		<p>평가손익 {signed(Math.round(holdings.reduce((total,h)=>total+h.profit,0)))}원 · 현재가 기준</p>
+		{#each holdings as h (h.i)}
+			{@const item = listings[h.i]}
+			{@const suffix = item.coin?'개':'주'}
+			<button class="holding" onclick={()=>sellHolding(h.i)}>
+				<strong>{item.name} · {won(h.shares)}{suffix}</strong>
+				<strong class:up={h.rate>0} class:down={h.rate<0}>{h.rate>0?'+':''}{h.rate.toFixed(2)}%</strong>
+				<span>평균 매수가 {h.averagePrice.toLocaleString('ko-KR',{maximumFractionDigits:2})}원</span>
+				<span>현재가 {won(h.price)}원</span>
+				<span>평가손익 {signed(Math.round(h.profit))}원</span>
+				<span>매도 가능 {won(h.available)}{suffix} ›</span>
+			</button>
+		{:else}
+			<p>보유한 종목이 없습니다.</p>
+		{/each}
+		{#if holdings.length}<small>종목을 선택하면 매도 주문 화면으로 이동합니다.</small>{/if}
+	</dialog>
+	<dialog bind:this={manager} aria-label="주문 관리">
+		<div class="pair"><strong>주문 관리</strong><button class="close" onclick={()=>manager?.close()}>닫기</button></div>
+		<div class="pair modes">
+			<button aria-pressed={!showHistory} class:active={!showHistory} onclick={()=>showHistory=false}>예약 {pending.length}건</button>
+			<button aria-pressed={showHistory} class:active={showHistory} onclick={()=>showHistory=true}>체결·취소 내역</button>
+		</div>
+		<p>전체 종목 · 매수 예약금 {won(account.reservedCash)}원</p>
+		<p role="status">{notice}</p>
+		{#each (showHistory ? orders.filter(o=>o.status!=='open') : pending) as order (order.i + '-' + order.id)}
+			{@const left = order.quantity - order.filled}
+			<article>
+				<div class="pair">
+					<strong>{order.name} <span class:up={order.side==='buy'} class:down={order.side==='sell'}>{order.side==='buy'?'매수':'매도'}</span></strong>
+					<small>{order.status==='open' ? (order.filled?'부분 체결':'예약 대기') : (order.status==='filled'?'체결 완료':order.filled?'잔량 취소':'취소 완료')}</small>
+				</div>
+				<p>{order.atClose?'조건부지정가 · ':''}{order.price===null?'시장가':won(order.price)+'원'} × {won(order.quantity)}{order.unit}</p>
+				{#if order.source || order.waiting || order.note || order.dayOnly}
+					<p>{order.source ?? ''} {order.waiting ? order.waiting+' 대기' : ''} {order.note ?? ''} {order.dayOnly?'해당 장 만료':''}</p>
+				{/if}
+				{#if order.filled}<p>체결 {won(order.filled)}{order.unit} · 총 {won(order.value)}원</p>{/if}
+				{#if order.status==='open'}
+					<div class="pair">
+						<small>잔량 {won(left)}{order.unit} · 현재가 {won(quotes[order.i].price)}원</small>
+						<button class="close" disabled={paused} onclick={()=>cancel(order.id,order.i)}>예약 취소</button>
+					</div>
+				{:else if left}
+					<small>취소 {won(left)}{order.unit}</small>
+				{/if}
+			</article>
+		{:else}
+			<p>{showHistory?'체결·취소 내역이 없습니다.':'대기 중인 예약이 없습니다.'}</p>
+		{/each}
+	</dialog>
+	<dialog bind:this={picker} aria-label="종목 목록" onclose={()=>browsing=false}>
+		{#if browsing}
+		<div class="pair"><strong>종목 목록</strong><button class="close" onclick={()=>picker?.close()}>닫기</button></div>
+		<input type="search" aria-label="종목명 검색" placeholder="종목명 검색" bind:value={query}/>
+		<div class="filters">
+			{#each filters as item}
+				<button class:active={filter===item} onclick={()=>filter=item}>{item}</button>
+			{/each}
+		</div>
+		<select aria-label="종목 목록 산업군" bind:value={sector}>
+			<option value="">모든 산업군</option>
+			{#each sectors as name}<option>{name}</option>{/each}
+		</select>
+		<p>{results.length}종목 · 현재가 · 직전 종가 대비 등락률</p>
+		{#each results as item (item.id)}
+			{@const quote = quotes[item.i]}
+			{@const change = (quote.price/item.opening - 1)*100}
+			<button class="listing" class:active={item.i===index} onclick={()=>choose(item.i)}>
+				<strong>{#if quotes[item.i].sidecar}<small class="halt">{quotes[item.i].sidecar?.side==='buy'?'매수':'매도'} 사이드카 </small>{/if}{favorites.includes(item.id)?'★ ':''}{item.name}</strong>
+				<strong>{won(quote.price)}원</strong>
+				<small>{item.sector} · {quote.position.shares}{item.coin?'개':'주'} · 미체결 {quote.position.orders.length}</small>
+				<span class:up={change>0} class:down={change<0}>{change>0?'+':''}{change.toFixed(2)}%</span>
+			</button>
+		{:else}
+			<p>조건에 맞는 종목이 없습니다.</p>
+		{/each}
+		{/if}
+	</dialog>
+	<nav class="mobile tabs" aria-label="거래 화면">
+		{#each tabs as item}
+			<button aria-pressed={tab===item} onclick={()=>switchTab(item)}>{item}</button>
+		{/each}
+	</nav>
+	<button class="headline mobile" onclick={()=>chartFor(economy.news[0].targets[0])}>
+		<strong>{dateLabel(economy.day)}</strong>
+		<span>{economy.news[0]?.headline ?? '공개된 소식이 없습니다.'}</span>
+	</button>
+	<div class="grid">
+		<section class="market" class:hiddenMobile={tab==='주문' || tab==='종목'}>
+			<div class="chartPanel" class:hiddenMobile={tab!=='차트'}>
+			{#key listing.id}
+				<div class="periods">
+					{#each periods as key}
+						<button class:active={key===period} aria-pressed={key===period} onclick={()=>{period=key;refresh()}}>{key}</button>
+					{/each}
+				</div>
+				{#key period}<PriceChart {sales} {unit} bind:hidden={hiddenAverages} bars={market.candles} average={account.averagePrice} {period}/>{/key}
+			{/key}
+			</div>
+			<div class="book" class:hiddenMobile={tab!=='호가'}>
+			<h2>호가창 <small>{closing?'직전 정규장 마감':'가격 / 잔량'}</small></h2>
+			{#each [market.asks.slice(0,5).reverse(),market.bids.slice(0,5)] as levels,i}
+				{#each levels as level}
+					<button class="row" class:ask={!i} class:chosen={selectedQuote===level.price}
+						onclick={()=>{orderType='지정가';price=level.price;selectedQuote=price;message=''}}>
+						{i?'매수':'매도'} <strong>{won(level.price)}원</strong> {level.quantity}{unit}
+					</button>
+				{/each}
+			{/each}
+			<p class="mobile hint">{selectedQuote ? '선택한 지정가 '+won(selectedQuote)+'원' : '호가를 누르면 지정가에 반영됩니다.'}</p>
+			</div>
+			<div class="economy" class:hiddenMobile={tab!=='뉴스'}>
+				<h2>{listing.name} <small>{listing.sector}</small></h2>
+				{#if financials.report !== null}
+					<div class="forecast">
+						<div><small>분기 예상 매출</small><strong>{won(financials.revenue ?? 0)}억 원</strong></div>
+						<div><small>예상 영업이익</small><strong>{won(financials.profit ?? 0)}억 원</strong></div>
+					</div>
+					{#if financials.lastProfit !== undefined}
+						<p>최근 발표 영업이익 {won(financials.lastProfit)}억 원</p>
+					{/if}
+					{#if financials.expectation}
+						<p>발표 전 시장 기대 · 예상 이익 대비 {financials.expectation>0?'+':''}{(financials.expectation*100).toFixed(1)}%</p>
+					{/if}
+					<p>다음 실적 발표 · {dateLabel(financials.report)}</p>
+					{#if financials.review !== null}
+						<p>선박 공급 계약 {financials.contracted?'진행 중':'없음'} · 다음 심사 {dateLabel(financials.review)}</p>
+					{/if}
+				{:else}
+					<p>가상화폐는 기업 실적 발표가 없습니다.</p>
+				{/if}
+				<h2>시장 뉴스 <small>{dateLabel(economy.day)}</small></h2>
+				<div class="pair">
+					<button class:active={!related} aria-pressed={!related} onclick={()=>related=false}>전체</button>
+					<button class:active={related} aria-pressed={related} onclick={()=>related=true}>관련 뉴스</button>
+				</div>
+				<div class="feed">
+					{#each headlines as story}
+						<article>
+							<small>{dateLabel(story.day)} · {story.kind}{story.strength ? ` · 강도 ${story.strength} · 신뢰도 ${story.confidence}%` : ''}</small>
+							<button class="story" onclick={()=>chartFor(story.targets[0])}>{story.headline}</button>
+							<div class="filters">
+								{#each story.targets as id}
+									<button onclick={()=>chartFor(id)}>{listings.find(item=>item.id===id)?.name} ›</button>
+								{/each}
+							</div>
+						</article>
+					{:else}
+						<p>공개된 관련 소식이 없습니다.</p>
+					{/each}
+				</div>
+			</div>
+			{#if !finished}<div class="mobile quick" class:chartActions={tab==='차트'}>
+				<button class="buy" onclick={()=>prepareOrder('buy')}>매수</button>
+				<button class="sell" onclick={()=>prepareOrder('sell')}>매도</button>
+			</div>{/if}
+		</section>
+		<section class="ticket" class:hiddenMobile={tab!=='주문' && tab!=='종목'}>
+			<div class="orderPanel" class:hiddenMobile={tab!=='주문'}>
+			{#if finished}<p>거래가 종료되었습니다.</p>{:else}
+			{#if risk.liquidating}<p>신규 주문 제한 · {risk.note}</p>{/if}
+			<div class="mobile sides">
+				<button class:buy={side==='buy'} aria-pressed={side==='buy'} onclick={()=>{side='buy';reviewingSale=false}}>매수</button>
+				<button class:sell={side==='sell'} aria-pressed={side==='sell'} onclick={()=>side='sell'}>매도</button>
+			</div>
+			<h2 class="desktop">내 계좌</h2>
+			<p class="desktop">현금 <strong>{won(account.cash)}원</strong></p>
+			<p>주문 가능 <strong>{won(available)}원</strong></p>
+			<p>보유 {account.shares}{unit} · 매도 가능 {sellable}{unit}</p>
+			{#if reviewingSale}
+				<div class="pair desktop review" bind:this={sellPanel}>
+					<strong>{listing.name} 매도</strong>
+					<button class="close" onclick={()=>{reviewingSale=false;message=''}}>일반 주문</button>
+				</div>
+			{:else}
+				<h2 class="desktop">주문</h2>
+			{/if}
+			{#if fixed}
+				<p>시간외 거래가 <strong>{won(market.closePrice)}원</strong> · 종가 고정</p>
+			{:else}
+			<div class="pair types">
+				<button aria-pressed={orderType==='지정가'} class:active={orderType==='지정가'} onclick={()=>orderType='지정가'}>지정가</button>
+				{#if !listing.coin}
+					<button aria-pressed={atClose} class:active={atClose} onclick={()=>orderType='조건부지정가'}>조건부지정가</button>
+				{/if}
+				<button aria-pressed={!limit} class:active={!limit} onclick={()=>{orderType='시장가';selectedQuote=null}}>시장가</button>
+			</div>
+			{#if limit}
+				<label for="price">가격 (원) · 호가 단위 {won(increment(price || 1))}원</label>
+				<div class="pair">
+					<button aria-label="한 호가 낮추기" disabled={!price || price<=1} onclick={()=>{price=movePrice(price,-1);selectedQuote=null}}>−</button>
+					<input id="price" type="number" min="1" step="any" bind:value={price} oninput={()=>selectedQuote=null} aria-invalid={invalid}
+						onkeydown={e=>{
+							if (price && (e.key==='ArrowUp'||e.key==='ArrowDown')) {
+								e.preventDefault();
+								selectedQuote=null;
+								price=movePrice(price,e.key==='ArrowUp'?1:-1);
+							}
+						}}/>
+					<button aria-label="한 호가 높이기" disabled={!price} onclick={()=>{price=movePrice(price,1);selectedQuote=null}}>+</button>
+				</div>
+				{#if invalid}<small>호가 단위에 맞는 가격을 입력하세요.</small>{/if}
+			{/if}
+			{#if atClose}
+				<small class="explain">정규장 마감 시 잔량을 시장가로 전환합니다. 지정가보다 불리하게 체결될 수 있으며 매수는 가용 현금까지 사용합니다.</small>
+			{:else if limit}
+				<select aria-label="지정가 유효 기간" bind:value={dayOnly}>
+					<option value={false}>취소 전까지 유지</option>
+					<option value={true}>{closing?'다음 정규장':'이번 장'} 마감 시 만료</option>
+				</select>
+			{/if}
+			{#if closing}
+				<p>개장 예약 · 시장가 매수는 가용 현금 전액을 한도로 예약합니다.</p>
+			{/if}
+			{#if limit && !atClose && !invalid}
+				<small class="explain">매수는 지정가 이하, 매도는 지정가 이상에서 체결됩니다. 미체결 수량은 자동으로 예약됩니다.</small>
+			{/if}
+			{/if}
+			<label for="quantity">수량 ({unit})</label>
+			<div class="pair amount">
+				<input id="quantity" type="number" min="1" bind:value={quantity}/>
+				<button disabled={finished || paused || !sellable} onclick={()=>{quantity=sellable;side='sell'}}>매도 전량 선택</button>
+			</div>
+			<div class="mobile">
+				<button class:buy={side==='buy'} class:sell={side==='sell'}
+					disabled={finished || paused || risk.liquidating || market.sidecar?.side===side || invalid || !Number.isSafeInteger(quantity) || quantity<1 || (side==='sell' && quantity>sellable)}
+					onclick={()=>submit(side)}>{side==='buy'?'매수':'매도'} 주문</button>
+			</div>
+			<div class="pair desktop">
+				{#if !reviewingSale}
+					<button class="buy" disabled={finished || paused || risk.liquidating || market.sidecar?.side==='buy' || invalid} onclick={()=>submit('buy')}>매수</button>
+				{/if}
+				<button class="sell" disabled={finished || paused || risk.liquidating || market.sidecar?.side==='sell' || invalid || quantity>sellable} onclick={()=>submit('sell')}>{reviewingSale?'매도 주문':'매도'}</button>
+			</div>
+			<details class="advanced">
+				<summary>미수 거래 · 채무 {won(risk.debt)}원</summary>
+				<p>게임 내 주식 시장가 매수 전용 · 체결액의 절반을 빌립니다. 추가 매수도 최초 상환일을 따릅니다.</p>
+				<p>세션당 이자 {rules.dailyBps/100}% · {rules.term}세션 뒤 개장 시 상환 · 담보 비율 {rules.minimumRatio}% 미만 또는 만기 시 예약 취소 후 현금과 보유 자산으로 자동 정산합니다.</p>
+				<p>원금 {won(risk.principal)}원 · 이자 {won(risk.interest)}원</p>
+				{#if risk.ratio!==null}<p>담보 비율 {risk.ratio.toFixed(1)}% · 순자산 {won(risk.equity)}원</p>{/if}
+				{#if !listing.coin}
+					<button class="buy" disabled={finished || paused || !economy.open || market.sidecar?.side==='buy' || risk.liquidating || !available}
+						onclick={()=>submit('buy','margin')}>시장가 미수 매수 · {quantity ?? 0}주</button>
+				{/if}
+			</details>
+			<p role="status">{message}</p>
+			<button class="allOrders" onclick={manageOrders}>전체 주문 관리 · 예약 {pending.length}건</button>
+			<h2>{listing.name} 미체결 {account.orders.length}건</h2>
+			{#each account.orders as order}
+				<p>{order.side==='buy'?'매수':'매도'} {order.price ? won(order.price)+'원' : '시장가'} × {order.remaining}{unit}
+					<button disabled={paused} onclick={()=>cancel(order.id)}>취소</button></p>
+			{/each}
+			{/if}
+			</div>
+			<div class="watch" class:hiddenMobile={tab!=='종목'}>
+				<div class="pair modes">
+					<button class:active={!onlyFavorites} aria-pressed={!onlyFavorites} onclick={()=>onlyFavorites=false}>전체 종목</button>
+					<button class:active={onlyFavorites} aria-pressed={onlyFavorites} onclick={()=>onlyFavorites=true}>관심 종목</button>
+				</div>
+				<input type="search" placeholder="종목명 검색" aria-label="거래 화면 종목 검색" bind:value={watchQuery}/>
+				<div class="pair">
+					<select aria-label="산업군" bind:value={watchSector}>
+						<option value="">모든 산업군</option>
+						{#each sectors as name}<option>{name}</option>{/each}
+					</select>
+					<select aria-label="정렬 기준" bind:value={sortBy}>
+						{#each ['기본순','상승률순','하락률순','거래량순'] as sort}<option>{sort}</option>{/each}
+					</select>
+				</div>
+				<p>{watchRows.length}종목 · 직전 종가 대비 · 세션 거래량</p>
+				{#key [watchQuery,watchSector,onlyFavorites,sortBy].join(':')}
+					<div class="watchlist">
+						{#each watchRows as item (item.id)}
+							<button class="listing" class:active={index===item.i} onclick={()=>chartFor(item.id)}>
+								<strong>{#if quotes[item.i].sidecar}<small class="halt">{quotes[item.i].sidecar?.side==='buy'?'매수':'매도'} 사이드카 </small>{/if}{favorites.includes(item.id)?'★ ':''}{item.name}</strong>
+								<strong>{won(item.price)}원</strong>
+								<small>{item.sector} · {won(item.volume)}{item.coin?'개':'주'} · {age(quotes[item.i].elapsedTicks)}</small>
+								<span class:up={item.change>0} class:down={item.change<0}>{item.change>0?'+':''}{item.change.toFixed(2)}%</span>
+							</button>
+						{:else}
+							<p>{onlyFavorites && !favorites.length?'종목명 옆 ☆ 버튼으로 추가하세요.':'조건에 맞는 종목이 없습니다.'}</p>
+						{/each}
+					</div>
+				{/key}
+			</div>
+		</section>
+	</div>
+	<p>경기 시드 {seed} · 한 계절 {time(total)} · 모의 거래 전용 · 새로고침 시 초기화</p>
+	</div>
+	{/if}
+</main>
+
+<style>
+	.session{border:1px solid var(--border);border-radius:14px;padding:14px;margin-bottom:14px;background:var(--panel)}
+	.session .pair{flex-wrap:wrap;font-size:14px;font-variant-numeric:tabular-nums}
+	.session .pair strong:last-child,.current{color:var(--accent)}
+	.timeline,.durations{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;margin:12px 0}
+	.timeline>div{background:var(--control);border-radius:4px;text-align:center;font-size:13px;padding-top:6px;overflow:hidden}
+	.timeline>div div{height:3px;background:var(--focus);margin-top:6px}
+	.durations label{margin:0;font-size:13px}
+	.durations input{padding:9px 4px}
+	.stats,.periods{display:flex;gap:6px 14px;flex-wrap:wrap;font-size:14px;margin-bottom:12px}
+	.periods{gap:4px}
+	.periods button{padding:9px 5px;flex:auto;font-size:13px}
+	@media(max-width:450px){.durations{grid-template-columns:1fr 1fr}.periods button{min-width:21%}}
+
+	.watchlist{max-height:min(55dvh,510px);overflow-y:auto;overscroll-behavior:contain}
+	.watch select{min-width:0;font-size:14px;padding:10px 6px}
+	.watch .listing small{font-size:12px}
+	.listing strong{font-size:15px}
+
+	.risk{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin:10px 0 16px;font-size:14px}
+	.risk button{padding:8px}
+	.risk{color:var(--accent)}
+	.advanced{margin-top:12px;padding:6px;border:1px solid var(--border);border-radius:10px}
+	.advanced button,select{width:100%}
+	select{font:inherit;color:var(--text);background:var(--control);border:none;border-radius:8px;padding:10px;margin:6px 0}
+	:global(html) {
+		color-scheme: light dark;
+		--page: #f3f6fb;
+		--panel: #ffffff;
+		--text: #17243b;
+		--muted: #40536c;
+		--border: #ced9e8;
+		--grid: #e2e9f2;
+		--control: #eaf0f8;
+		--selected: #d4e4fa;
+		--accent: #164f96;
+		--focus: #165eb5;
+		--star: #774d00;
+		--rise: #ac1e35;
+		--fall: #1356a8;
+		--candle-up: #d22b42;
+		--candle-down: #1966c8;
+		--bid: #ffebee;
+		--ask: #e7f1ff;
+		--overlay: #172c495e;
+		--veil: #f3f6fbea;
+	}
+	@media (prefers-color-scheme: dark) {
+		:global(html) {
+			--page: #0c111a;
+			--panel: #151e2c;
+			--text: #eef4ff;
+			--muted: #afc0d7;
+			--border: #334259;
+			--grid: #273449;
+			--control: #26364c;
+			--selected: #364c69;
+			--accent: #aed3ff;
+			--focus: #76b6ff;
+			--star: #ffd46e;
+			--rise: #ff9393;
+			--fall: #88bcff;
+			--candle-up: #ff7979;
+			--candle-down: #65afff;
+			--bid: #402937;
+			--ask: #1b3451;
+			--overlay: #060a13cc;
+			--veil: #070d19dd;
+		}
+	}
+	:is(button,input):focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+	.buy,.sell{color:white}
+	input::placeholder{color:var(--muted);opacity:1}
+
+	.manage strong{font-size:14px;color:var(--accent)}
+	.modes{margin-top:12px}
+	.modes button{font-size:14px;padding:12px 4px}
+	article{border-top:1px solid var(--border);padding:14px 0}
+	article p{margin:8px 0}
+	.explain{display:block;line-height:1.5;margin:6px 0;word-break:keep-all}
+	.allOrders{width:100%;color:var(--accent)}
+	@media(max-width:540px){header>strong{display:none}header button{flex:auto;padding:10px 4px}}
+	dialog{width:min(440px,86vw);max-height:80dvh;border:1px solid var(--border);border-radius:16px;color:inherit;background:var(--panel);padding:14px}
+	dialog::backdrop{background:var(--overlay)}
+	.pair .close{flex:none}
+	.filters{display:flex;gap:5px;flex-wrap:wrap}
+	.filters button{font-size:14px;padding:9px}
+	.listing{display:grid;grid-template-columns:1fr auto;width:100%;text-align:left;gap:4px;margin-top:5px}
+	.listing :nth-child(even){text-align:right}
+	.up{color:var(--rise)}.down{color:var(--fall)}
+	.pick{font-weight:700;padding:10px 8px}
+	@media(max-width:430px){
+		.instrument{flex-wrap:wrap}
+		.instrument button.favorite{font-size:0}
+		.instrument .favorite::before{content:'☆';font-size:18px}
+		.instrument .favorite[aria-pressed=true]::before{content:'★'}
+	}
+	.menu{max-width:420px;margin:10vh auto;text-align:center}
+	.menu button{width:100%;font-weight:700;margin-top:12px}
+	.menu svg{margin:16px 0}
+	summary{cursor:pointer;color:var(--accent);padding:8px}
+	#price{appearance:textfield;min-width:0}
+	#price::-webkit-inner-spin-button{appearance:none}
+	:global(body){margin:0;background:var(--page);color:var(--text);font:16px system-ui}
+	main{max-width:1100px;margin:auto;padding:4vw}
+	header,.row,.pair{display:flex;align-items:center;justify-content:space-between;gap:10px}
+	header{margin-bottom:24px;flex-wrap:wrap}
+	header strong{font-size:23px}
+	.grid{display:grid;grid-template-columns:1.7fr 1fr;gap:16px}
+	section{background:var(--panel);border:1px solid var(--border);border-radius:16px;padding:24px;min-width:0}
+	h2{font-size:18px;margin:28px 0 16px}
+	h2:first-child{margin-top:0}
+	small,span,p,label{color:var(--muted);font-size:14px}
+	b{font-size:32px}
+	svg{width:100%;background:repeating-linear-gradient(var(--grid) 0 1px, transparent 1px 25%)}
+	button,input{font:inherit;color:inherit;background:var(--control);border:0;border-radius:8px;padding:12px}
+	button{cursor:pointer}
+	button:where(:enabled:hover),.active{background:var(--selected)}
+	button:disabled{opacity:.5}
+	.row,input{width:100%;box-sizing:border-box;margin:6px 0}
+	.row{color:var(--rise)}
+	.ask{color:var(--fall)}
+	.pair button{flex:1}
+	.amount button{flex:none;font-size:14px}
+	.favorite[aria-pressed=true]{color:var(--star)}
+	.amount{margin-bottom:12px}
+	#quantity{min-width:0}
+	button:disabled{cursor:default}
+	label{display:block;margin:16px 0}
+	.buy{background:#bb394b}.sell{background:#2363ba}
+	.instrument{display:flex;align-items:center;gap:14px;margin-bottom:16px}
+	.instrument b{font-size:24px;font-variant-numeric:tabular-nums}
+	.instrument .favorite{margin-left:auto;font-size:14px}
+	.row.chosen{outline:2px solid var(--focus)}
+	.forecast{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+	.forecast div{padding:12px;border-radius:10px;background:var(--control)}
+	.forecast strong{display:block;margin-top:6px}
+	.feed{max-height:340px;overflow:auto;margin-top:12px}
+	.story{display:block;width:100%;padding:9px 0;text-align:left;background:none;line-height:1.5;word-break:keep-all}
+	.story:hover{text-decoration:underline}
+	.holding{display:grid;grid-template-columns:1fr auto;gap:9px;width:100%;margin:12px 0;text-align:left}
+	.holding :nth-child(even){text-align:right}
+	.holding span{font-size:13px}
+	.review{margin:16px 0;color:var(--fall)}
+	@media(max-width:400px){
+		.holding{grid-template-columns:1fr}
+		.holding :nth-child(even){text-align:left}
+		header button{font-size:12px;padding:10px 4px}
+	}
+	.economy h2{margin:24px 0 12px}
+	.headline{width:100%;font-size:13px;align-items:center;margin-bottom:12px}
+	.headline strong{white-space:nowrap;color:var(--accent)}
+	.headline span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+	.goal{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:8px}
+	.goal progress{flex:1;min-width:90px;height:8px;accent-color:var(--accent)}
+	.mobile{display:none}
+	@media(min-width:1160px){
+		main{max-width:none;padding:16px 1.5vw}
+		header{margin-bottom:10px;justify-content:flex-start}
+		header>strong{margin-right:auto}
+		header button,.grid button:not(.row,.listing,.story){padding:9px 11px}
+		.session{display:grid;grid-template-columns:1fr 1fr;align-items:center;column-gap:24px}
+		.session .goal{margin:0}
+		.session .timeline{grid-column:1/-1}
+		.session>small{grid-column:1/-1}
+		.orderPanel input{padding:9px;margin:3px 0}
+		.orderPanel .explain{font-size:13px}
+		.grid .orderPanel h2:first-of-type{margin-top:0}
+		.economy p{margin:9px 0}
+		.grid{grid-template-columns:minmax(290px,1fr) minmax(400px,1.6fr) minmax(320px,1fr);gap:12px;align-items:start}
+		.market,.ticket{display:contents}
+		.grid section>div:not(.quick){min-width:0;background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:16px}
+		.economy{grid-area:1/1/3/2}
+		.economy h2:first-child{margin-top:0}
+		.feed{max-height:max(330px,calc(100dvh - 575px))}
+		.chartPanel{grid-area:1/2}
+		.book{grid-area:2/2}
+		.orderPanel{grid-area:1/3/3/4}
+		.grid .row{margin:2px 0;padding:6px 10px}
+		.orderPanel p,.orderPanel label{margin:9px 0}
+		.orderPanel h2{margin:12px 0}
+		.session{padding:10px 14px;margin-bottom:10px}
+		.timeline{margin:6px 0}
+		.instrument{margin-bottom:8px}
+	}
+	@media(min-width:1160px) and (max-width:1539px){
+		.ticket{display:block;grid-area:1/3/3/4;border:0;padding:0;background:none}
+		.grid .ticket .watch{margin-top:12px}
+		.grid{grid-template-rows:auto 1fr}
+	}
+	@media(min-width:1540px){
+		.grid{grid-template-columns:minmax(300px,1fr) minmax(430px,1.55fr) minmax(300px,1fr) minmax(310px,1fr)}
+		.grid .watch{grid-area:1/4/3/5}
+		.watchlist{max-height:max(340px,calc(100dvh - 495px))}
+	}
+	@media(min-width:1780px){
+		.grid{grid-template-columns:1.1fr 1.65fr minmax(235px,.8fr) 1.1fr 1.1fr}
+		.book{grid-area:1/3}
+		.orderPanel{grid-area:1/4}
+		.grid .watch{grid-area:1/5}
+		.grid .row{margin:3px 0;padding:9px 8px}
+	}
+	@media(max-width:760px){
+		main{padding:12px}
+		.grid{grid-template-columns:1fr}
+		section{padding:14px}
+		.mobile{display:flex;gap:8px}
+		.mobile button{flex:1;min-height:44px;font-weight:650}
+		.desktop,.hiddenMobile{display:none}
+		header{gap:6px;margin-bottom:14px}
+		header strong{margin-right:auto;font-size:16px}
+
+		header button,.instrument .favorite{padding:10px 8px;font-size:13px}
+		.instrument{gap:8px;margin:0 0 10px}
+		.instrument b{font-size:19px}
+		.tabs{margin-bottom:12px;border-bottom:1px solid var(--border)}
+		.tabs button{border-radius:0;background:none;color:var(--muted)}
+		.tabs button[aria-pressed=true]{box-shadow:inset 0 -3px var(--focus);color:var(--text)}
+		.market .economy h2{margin:12px 0}
+		.market h2{font-size:16px;margin:0 0 8px}
+		.market p,.ticket p{margin:10px 0}
+		.tabs button{padding:10px 3px;white-space:nowrap}
+		.market .row{padding:8px 12px;min-height:36px;margin:3px 0;background:var(--bid)}
+		.market .ask{background:var(--ask)}
+		.quick{position:sticky;bottom:0;background:var(--panel);padding:14px 0 max(6px,env(safe-area-inset-bottom))}
+		.quick.chartActions{position:static}
+		.ticket label{margin:12px 0 0}
+		.ticket h2{font-size:16px;border-top:1px solid var(--border);padding-top:14px;margin:16px 0}
+		.ticket .amount{margin-bottom:8px}
+		.ticket button{min-height:42px}
+		.hint{justify-content:center}
+	}
+	@media(max-width:350px){
+		.instrument .favorite{font-size:12px;padding:10px 4px}
+		.instrument{gap:4px}
+		.instrument b{font-size:16px}
+	}
+	.halt{color:var(--star);font-weight:700}
+	.grid .types{gap:4px}
+	.grid .types button{padding:10px 3px;font-size:14px;white-space:nowrap}
+	.grid .types button:nth-child(2):not(:last-child){flex:1.65}
+</style>
