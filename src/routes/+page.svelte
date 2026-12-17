@@ -16,7 +16,6 @@
 	let total = $derived(phases.reduce((sum,key)=>sum+lengths[key],0));
 	const age = (ticks:number) => ticks<5 ? '방금' : ticks<300 ? Math.floor(ticks/5)+'초 전' : Math.floor(ticks/300)+'분 전';
 	let risk = $state.raw(game.risk());
-	let dayOnly = $state(false);
 	let hiddenAverages = $state<number[]>([]);
 	const time = (minute:number) => String(Math.floor(minute/60)).padStart(2,'0')+':'+String(minute%60).padStart(2,'0');
 	let seed = $state(42);
@@ -78,7 +77,6 @@
 		if (i !== index) {
 			reviewingSale = false;
 			index = i;
-			dayOnly = false;
 			refresh();
 			price = quotes[i].price;
 			quantity = 1;
@@ -253,11 +251,10 @@
 	function submit(side: Side, mode: 'normal'|'margin' = 'normal') {
 		if (finished || paused || risk.liquidating) return;
 		const requestId = String(++serial);
-		const instructions = { atClose, dayOnly:limit && !atClose && dayOnly };
 		const result = mode==='margin' ? game.marginBuy(index,quantity,requestId)
 			: sim.order(fixed ? {requestId,side,quantity,type:'limit',limitPrice:market.closePrice}
 				: limit ? {requestId,side,quantity,type:'limit',limitPrice:price}
-				: {requestId,side,quantity,type:'market',maxSpend:available}, instructions);
+				: {requestId,side,quantity,type:'market',maxSpend:available}, {atClose});
 		refresh();
 		const filled = result.trades.reduce((sum,t)=>sum+t.quantity,0);
 		const action = side === 'buy' ? '매수' : '매도';
@@ -441,8 +438,8 @@
 					<small>{order.status==='open' ? (order.filled?'부분 체결':'예약 대기') : (order.status==='filled'?'체결 완료':order.filled?'잔량 취소':'취소 완료')}</small>
 				</div>
 				<p>{order.atClose?'조건부지정가 · ':''}{order.price===null?'시장가':won(order.price)+'원'} × {won(order.quantity)}{order.unit}</p>
-				{#if order.source || order.waiting || order.note || order.dayOnly}
-					<p>{order.source ?? ''} {order.waiting ? order.waiting+' 대기' : ''} {order.note ?? ''} {order.dayOnly?'해당 장 만료':''}</p>
+				{#if order.source || order.waiting || order.note}
+					<p>{order.source ?? ''} {order.waiting ? order.waiting+' 대기' : ''} {order.note ?? ''}</p>
 				{/if}
 				{#if order.filled}<p>체결 {won(order.filled)}{order.unit} · 총 {won(order.value)}원</p>{/if}
 				{#if order.status==='open'}
@@ -613,17 +610,12 @@
 			{/if}
 			{#if atClose}
 				<small class="explain">정규장 마감 시 잔량을 시장가로 전환합니다. 지정가보다 불리하게 체결될 수 있으며 매수는 가용 현금까지 사용합니다.</small>
-			{:else if limit}
-				<select aria-label="지정가 유효 기간" bind:value={dayOnly}>
-					<option value={false}>취소 전까지 유지</option>
-					<option value={true}>{closing?'다음 정규장':'이번 장'} 마감 시 만료</option>
-				</select>
 			{/if}
 			{#if closing}
 				<p>개장 예약 · 시장가 매수는 가용 현금 전액을 한도로 예약합니다.</p>
 			{/if}
 			{#if limit && !atClose && !invalid}
-				<small class="explain">매수는 지정가 이하, 매도는 지정가 이상에서 체결됩니다. 미체결 수량은 자동으로 예약됩니다.</small>
+				<small class="explain">매수는 지정가 이하, 매도는 지정가 이상에서 체결됩니다. 미체결 잔량은 {closing?'다음 정규장':'정규장'} 마감 시 만료됩니다.</small>
 			{/if}
 			{/if}
 			<label for="quantity">수량 ({unit})</label>
@@ -734,6 +726,7 @@
 		--border: #ced9e8;
 		--grid: #e2e9f2;
 		--control: #eaf0f8;
+		--scroll-thumb: #798da8;
 		--selected: #d4e4fa;
 		--accent: #164f96;
 		--focus: #165eb5;
@@ -756,6 +749,7 @@
 			--border: #334259;
 			--grid: #273449;
 			--control: #26364c;
+			--scroll-thumb: #7e97b7;
 			--selected: #364c69;
 			--accent: #aed3ff;
 			--focus: #76b6ff;
@@ -768,6 +762,30 @@
 			--ask: #1b3451;
 			--overlay: #060a13cc;
 			--veil: #070d19dd;
+		}
+	}
+	@media (forced-colors: none) {
+		:global(html), :global(body *) {
+			scrollbar-width:thin;
+			scrollbar-color:var(--scroll-thumb) var(--control);
+		}
+		@supports selector(::-webkit-scrollbar) {
+			:global(html), :global(body *) {
+				scrollbar-width:auto;
+				scrollbar-color:auto;
+			}
+			:global(::-webkit-scrollbar){width:12px;height:12px}
+			:global(::-webkit-scrollbar-track), :global(::-webkit-scrollbar-corner){
+				background:var(--control);
+				border-radius:12px;
+			}
+			:global(::-webkit-scrollbar-thumb){
+				background:var(--scroll-thumb);
+				border:3px solid var(--control);
+				border-radius:12px;
+			}
+			:global(::-webkit-scrollbar-thumb:hover){background:var(--accent)}
+			:global(::-webkit-scrollbar-thumb:active){background:var(--focus)}
 		}
 	}
 	:is(button,input):focus-visible{outline:2px solid var(--focus);outline-offset:2px}

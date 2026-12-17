@@ -19,7 +19,7 @@ export type TradingTime = { phase:Phase; progress:number; day:number };
 export type Instructions = {
 	note?: string;
 	atClose?: boolean;
-	dayOnly?: boolean; take?: number; stop?: number;
+	take?: number; stop?: number;
 	source?: '미수' | '반대매매';
 };
 type PlayerOrder = Instructions & {
@@ -50,15 +50,14 @@ export class Simulation {
 	setOpen(open:boolean) {
 		if (open === this.open) return;
 		this.open = open;
-		if (!open) this.cancelOrders(true);
+		if (!open) this.cancelOrders('장 마감 만료');
 	}
 
-	cancelOrders(dayOnly=false) {
+	cancelOrders(reason='위험 관리 취소') {
 		for (const {id} of this.exchange.account('player').orders) {
 			const order = this.journal.get(id)!;
-			if (dayOnly && !order.dayOnly) continue;
 			this.order({type:'cancel',requestId:'cancel-'+(++this.serial),orderId:id});
-			order.note = dayOnly ? '장 마감 만료' : '위험 관리 취소';
+			order.note = reason;
 		}
 	}
 
@@ -189,19 +188,12 @@ export class Simulation {
 			this.record(result.trades);
 		} else if (this.phase==='시간외') {
 			this.lastBook=this.exchange.quote();
-			this.cancelOrders(true);
+			this.cancelOrders('장 마감 만료');
 			this.closePrice=this.exchange.price ?? this.config.reference;
-			for (const order of this.exchange.account('player').orders) {
-				if (this.waiting.has(order.id)) continue;
-				this.waiting.set(order.id,{type:'limit',requestId:'carry-'+order.id,side:order.side,
-					quantity:order.remaining,limitPrice:order.price});
-				this.journal.get(order.id)!.waiting='개장';
-				this.revision++;
-			}
 			this.exchange.closeRegular();
 		} else if (this.phase==='장후') {
 			this.open=false;
-			this.cancelOrders(true);
+			this.cancelOrders('시간외 마감 만료');
 			this.exchange.closeRegular();
 		}
 	}
@@ -325,7 +317,7 @@ export class Simulation {
 		if (this.phase==='시간외' && command.type!=='cancel') {
 			if (conditional || command.type!=='limit' || command.limitPrice!==this.closePrice)
 				return reject('시간외에는 종가 지정가 주문만 가능합니다.');
-			options={...options,dayOnly:true,note:'시간외 종가'};
+			options={...options,note:'시간외 종가'};
 		}
 		const park = !this.open || conditional;
 		const receipt = this.exchange.dispatch('player', command, park, this.sessionMode && !this.open && !conditional);

@@ -82,12 +82,11 @@ export class Exchange {
 		return { lastPrice: this.lastPrice, bids: levels('buy'), asks: levels('sell') };
 	}
 
-	// Preserve GTC reservations while separating the regular and closing-price books.
+	// Release the active book without touching reservations for the next opening.
 	closeRegular() {
 		for (const side of ['buy','sell'] as const) {
 			for (const order of this.book[side]) {
-				if (order.owner==='player') this.parked.set(order.id,{...order,auction:true});
-				else this.reserve(order,-order.remaining);
+				this.reserve(order,-order.remaining);
 			}
 			this.book[side]=[];
 		}

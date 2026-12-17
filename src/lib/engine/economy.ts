@@ -257,7 +257,7 @@ export function createGame(seed = defaults.seed, dayTicks = ticksPerDay) {
 		if (next<minute) {
 			economy.advanceDay();
 			state=economy.snapshot();
-			for (const item of instruments) if (item.coin) item.sim.cancelOrders(true);
+			for (const item of instruments) if (item.coin) item.sim.cancelOrders('장 마감 만료');
 		}
 		minute=next;
 		const wasOpen=open;

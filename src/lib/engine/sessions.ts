@@ -43,7 +43,7 @@ export function createSessionGame(seed=defaults.seed, settings=durations, limit=
 	function finish() {
 		finished=true;
 		for (const item of instruments) {
-			item.sim.cancelOrders();
+			item.sim.cancelOrders('경기 종료 취소');
 			item.sim.setLocked(true);
 		}
 	}
@@ -82,7 +82,7 @@ export function createSessionGame(seed=defaults.seed, settings=durations, limit=
 				prepare();
 			}
 			if (phase==='시간외') {
-				for(const {coin,sim} of instruments) if(coin) sim.cancelOrders(true);
+				for(const {coin,sim} of instruments) if(coin) sim.cancelOrders('장 마감 만료');
 			}
 		}
 		const progress=elapsed/(seconds[phase]*hz);

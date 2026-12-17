@@ -45,7 +45,7 @@ test('pre-open has history and real orders but no trades, keeps the closing book
 	assert.ok(sim.snapshot().candles.length>5);
 	assert.ok(g.snapshot().news.length);
 	assert.equal(sim.summary().volume,0);
-	const order=sim.order(limit('day','buy',50000,2),{dayOnly:true});
+	const order=sim.order(limit('day','buy',50000,2));
 	assert.equal(order.status,'open');
 	advance(g,149);
 	assert.deepEqual(sim.snapshot().bids,book.bids);
@@ -61,24 +61,24 @@ test('pre-open has history and real orders but no trades, keeps the closing book
 	assert.equal(sim.summary().position.reservedCash,0);
 });
 
-test('session phases, closing-price-only trading, DAY expiration and GTC carry',()=>{
+test('session phases, closing-price-only trading, all limits expire and post-close orders survive until next regular close',()=>{
 	const g=createSessionGame(7,short);
 	const sim=g.instruments[0].sim;
-	sim.order(limit('day','buy',1,2),{dayOnly:true});
-	sim.order(limit('gtc','buy',2,3));
+	sim.order(limit('day','buy',1,2));
+	sim.order(limit('second','buy',2,3));
 	advance(g,29);
 	const lastBook=sim.snapshot();
 	g.step();
 	assert.equal(g.snapshot().phase,'시간외');
-	assert.equal(sim.summary().position.reservedCash,6);
+	assert.equal(sim.summary().position.reservedCash,0);
 	const close=sim.summary().price;
 	assert.equal(sim.order(limit('wrong','buy',1)).status,'rejected');
 	assert.equal(sim.order(limit('close','buy',close,20)).status,'open');
 	advance(g,10);
 	assert.equal(g.snapshot().phase,'장후');
 	assert.equal(sim.summary().price,close);
-	assert.equal(sim.summary().position.reservedCash,6);
-	sim.order(limit('tomorrow','buy',3,4),{dayOnly:true});
+	assert.equal(sim.summary().position.reservedCash,0);
+	sim.order(limit('tomorrow','buy',3,4));
 	advance(g,10);
 	assert.equal(g.snapshot().session,2);
 	assert.equal(g.snapshot().day,510);
@@ -86,9 +86,9 @@ test('session phases, closing-price-only trading, DAY expiration and GTC carry',
 	assert.deepEqual(sim.snapshot().asks,lastBook.asks);
 	assert.equal(g.instruments[0].opening,close);
 	assert.equal(sim.summary().volume,0);
-	assert.equal(sim.summary().position.reservedCash,18);
+	assert.equal(sim.summary().position.reservedCash,12);
 	advance(g,30);
-	assert.equal(sim.summary().position.reservedCash,6);
+	assert.equal(sim.summary().position.reservedCash,0);
 });
 
 test('margin uses sessions rather than calendar days and coins trade during preparation',()=>{

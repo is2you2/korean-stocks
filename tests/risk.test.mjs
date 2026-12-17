@@ -15,29 +15,29 @@ const buy=(sim,quantity=5)=>sim.order({type:'market',side:'buy',quantity,maxSpen
 const sell=(quantity,requestId='s')=>({type:'market',side:'sell',quantity,requestId});
 const bid=(requestId)=>({type:'limit',side:'buy',quantity:2,limitPrice:1,requestId});
 
-test('Friday close expires DAY, freezes stocks through weekend, queues and cancels for Monday',()=>{
+test('Friday close expires all limits, freezes stocks through weekend, queues and cancels for Monday',()=>{
 	const g=createGame();
 	const stock=g.instruments[0].sim, coin=g.instruments.at(-1).sim;
 	until(g,s=>s.day%7===4 && s.open);
-	stock.order(bid('day'),{dayOnly:true});
-	stock.order(bid('gtc'));
+	stock.order(bid('day'));
+	stock.order(bid('second'));
 	until(g,s=>!s.open);
-	assert.equal(stock.summary().position.reservedCash,2);
+	assert.equal(stock.summary().position.reservedCash,0);
 	const last=stock.snapshot().candles;
 	const other=coin.snapshot().candles;
 	const pending=stock.order({type:'market',side:'buy',quantity:1,maxSpend:50000,requestId:'closed'});
-	assert.equal(stock.summary().position.reservedCash,50002);
+	assert.equal(stock.summary().position.reservedCash,50000);
 	assert.equal(stock.orderHistory().at(-1).waiting,'개장');
 	stock.order({type:'cancel',requestId:'undo',orderId:pending.orderId});
-	assert.equal(stock.summary().position.reservedCash,2);
-	stock.order({type:'limit',side:'buy',quantity:1,limitPrice:50000,requestId:'again'},{dayOnly:true});
+	assert.equal(stock.summary().position.reservedCash,0);
+	stock.order({type:'limit',side:'buy',quantity:1,limitPrice:50000,requestId:'again'});
 	until(g,s=>s.day%7===0 && !s.open);
 	assert.deepEqual(stock.snapshot().candles,last);
 	assert.notDeepEqual(coin.snapshot().candles,other);
 	assert.equal(stock.summary().position.shares,0);
 	until(g,s=>s.open);
 	assert.equal(stock.summary().position.shares,1);
-	assert.equal(stock.summary().position.reservedCash,2);
+	assert.equal(stock.summary().position.reservedCash,0);
 });
 
 test('protective pair reserves once and fills on actual trade crossing either boundary',()=>{

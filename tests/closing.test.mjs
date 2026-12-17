@@ -38,7 +38,7 @@ test('preopen conditional buys convert at close, cancelled and normal limits do 
 	assert.equal(sim.summary().position.shares,0);
 	run(g,1);
 	assert.equal(sim.summary().position.shares,1);
-	assert.equal(sim.summary().position.reservedCash,1);
+	assert.equal(sim.summary().position.reservedCash,0);
 	assert.match(sim.orderHistory()[0].note,/마감 시장가/);
 	assert.equal(sim.order(limit('late','buy',1),opts).status,'rejected');
 	assert.equal(g.instruments.at(-1).sim.order(limit('coin','buy',1),opts).status,'rejected');
@@ -88,4 +88,26 @@ test('new orders are blocked only for the overheated direction and instrument',(
 		}
 	}
 	assert.equal(seen.size,2);
+});
+
+test('regular close releases unsold shares and coin cash without carrying limits',()=>{
+	const g=createSessionGame(42,settings);
+	const sim=g.instruments[0].sim;
+	const coin=g.instruments.at(-1).sim;
+	run(g,10);
+	sim.order(limit('buy','buy',50000,3));
+	sim.order(limit('sell','sell',60000,2));
+	coin.order(limit('coin','buy',1,3));
+	assert.equal(sim.summary().position.reservedShares,2);
+	assert.equal(coin.summary().position.reservedCash,3);
+	run(g,20);
+	assert.equal(sim.summary().position.shares,3);
+	assert.equal(sim.summary().position.reservedShares,0);
+	assert.equal(coin.summary().position.reservedCash,0);
+	for(const item of [sim,coin]){
+		assert.equal(item.orderHistory().at(-1).note,'장 마감 만료');
+		assert.equal(item.orderHistory().at(-1).status,'cancelled');
+	}
+	run(g,30);
+	assert.equal(sim.summary().position.orders.length,0);
 });
