@@ -1,3 +1,4 @@
+import { Liquidity } from './liquidity.ts';
 import { Sidecar } from './sidecar.ts';
 import { History, type Period } from './history.ts';
 import { stream } from './random.ts';
@@ -98,6 +99,23 @@ export class Simulation {
 		return Array.from(this.journal.values(), order => ({ ...order }));
 	}
 
+	private liquidity:Liquidity;
+	private portfolios=new Set<string>();
+
+	registerFund(id:string,wallet:Wallet,contribution:number){
+		this.exchange.register(id,wallet,contribution);
+		this.portfolios.add(id);
+	}
+	fundBalance(id:string){return this.exchange.balance(id)}
+	indicators(){return this.liquidity.read(this.exchange,this.tick)}
+	// Portfolio managers can only submit ordinary orders against the live book.
+	fundTrade(id:string,side:'buy'|'sell',quantity:number,forced=false){
+		if(!this.portfolios.has(id)||this.phase!=='장중'||(!forced && this.sidecar.at(this.tick)?.side===side))return [];
+		const {cash,reservedCash}=this.exchange.balance(id);
+		const result=this.exchange.dispatchAgent(id,{type:'market',requestId:String(++this.serial),side,quantity,maxSpend:cash-reservedCash});
+		this.agentFills(id,result);
+		return result.trades;
+	}
 	private exchange: Exchange;
 	private config: typeof defaults;
 	private seed: number;
@@ -114,9 +132,10 @@ export class Simulation {
 	private volume = 0;
 	private flow = new Map<string,number>();
 
+	get twoSided(){return this.exchange.twoSided}
 	diagnostics() {
-		return [...groups,'maker','bot'].map(owner=>({
-			owner,...this.exchange.balance(owner),volume:this.flow.get(owner) ?? 0
+		return [...groups,'maker','bot',...this.portfolios].map(owner=>({
+			owner,shared:this.portfolios.has(owner),...this.exchange.balance(owner),volume:this.flow.get(owner) ?? 0
 		}));
 	}
 	private history:History;
@@ -137,7 +156,7 @@ export class Simulation {
 		const price=Math.max(1,Math.floor(target/tickSize(target))*tickSize(target));
 		this.exchange.dispatchAgent(buy?'value':'retail',{
 			type:'limit',requestId:String(++this.serial),side:buy?'buy':'sell',
-			limitPrice:price,quantity:1+Math.floor(this.participation()*depth)
+			limitPrice:price,quantity:1+Math.floor(this.participation()**2*depth*Math.min(15,6*Math.sqrt(10000/price)))
 		},true);
 	}
 
@@ -164,6 +183,7 @@ export class Simulation {
 		this.sessionOpen=null;
 		if (this.coin) return;
 		this.lastBook ??= this.exchange.quote();
+		this.liquidity.reset();
 		this.phase='장전';
 		this.open=false;
 		this.exchange.closeRegular();
@@ -185,7 +205,7 @@ export class Simulation {
 				if (result.cancelled.includes(id)) order.status='cancelled';
 				this.revision++;
 			}
-			this.record(result.trades);
+			this.record(result.trades,true);
 		} else if (this.phase==='시간외') {
 			this.lastBook=this.exchange.quote();
 			this.cancelOrders('장 마감 만료');
@@ -221,6 +241,7 @@ export class Simulation {
 		this.seed = c.seed;
 		this.participation=stream(c.seed,505);
 		this.history=new History();
+		this.liquidity=new Liquidity(c,coin);
 		this.botRandom = stream(c.seed,404);
 		this.botPhase = Math.floor(this.botRandom()*77);
 		this.strategy = (bot?.id ?? 0)%4;
@@ -242,20 +263,31 @@ export class Simulation {
 	seedHistory(years:number, endDay=0) {
 		const {seed,reference,depth}=this.config;
 		const random=stream(seed,606);
-		const count=(years*2-1)*1200;
-		const activity=depth<=12 ? .035 : depth<=20 ? .09 : depth<35 ? .19 : .38;
+		const days=years*360-180;
+		const activity=depth<=12 ? .035 : depth<=20 ? .085 : depth<35 ? .16 : .32;
 		const trades=[];
 		let price=reference;
-		for(let tick=-1;tick>=-count;tick--) {
-			if(tick!==-1 && random()>activity) continue;
-			trades.push({tick,price,quantity:1+Math.floor(random()*depth)});
-			const raw=Math.max(1,price*(1+(random()-.5)*.018));
-			const unit=this.coin?1:tickSize(raw);
-			price=Math.max(unit,Math.round(raw/unit)*unit);
+		let drift=0,interest=1;
+		// Work backwards in short regimes to join the live warmup at reference.
+		// Quiet days retain their close and contribute no volume.
+		for(let d=1;d<=days;d++){
+			if(d===1 || random()<.065){
+				drift=(random()-.5)*.28;
+				interest=.55+random()**2*2.3;
+			}
+			for(let i=0;i<13;i++){
+				if((d!==1 || i!==0) && random()>activity*interest)continue;
+				const budget=(45000+random()**3*1800000)*(.55+depth/45)*interest;
+				const quantity=Math.max(1,Math.min(depth*14,Math.floor(budget/price)));
+				trades.push({day:endDay-d,price,quantity});
+				const direction=random()<.5+drift+(reference-price)/reference*.25?1:-1;
+				const steps=1+Math.floor(random()**3*4*interest);
+				for(let n=0;n<steps;n++)price=this.coin?Math.max(1,price+direction):nextPrice(price,direction);
+			}
 		}
-		for(let tick=-count;tick<0;tick++) {
-			this.history.advance(tick,endDay+Math.floor(tick*180/1200),price);
-			if(trades.at(-1)?.tick===tick) {
+		for(let day=endDay-days;day<endDay;day++){
+			this.history.advance(day-endDay,day,price);
+			while(trades.at(-1)?.day===day){
 				const trade=trades.pop()!;
 				price=trade.price;
 				this.history.trade(price,trade.quantity);
@@ -268,8 +300,9 @@ export class Simulation {
 		return this.seed / 2 ** 32;
 	}
 
-	private record(trades: readonly Trade[]) {
+	private record(trades: readonly Trade[],auction=false) {
 
+		this.liquidity.observe(trades,auction);
 		for (const {price, quantity, buyOrderId, sellOrderId} of trades) {
 			this.volume+=quantity;
 			if (this.sessionOpen===null) this.sessionOpen=price;
@@ -361,12 +394,17 @@ export class Simulation {
 			sessionOpen:this.sessionOpen, closePrice:this.closePrice, candles:this.history.read(period) };
 	}
 
-	private tradeBot(bias:number) {
+	private tradeBot(bias:number,live=false) {
 		if (Math.abs(bias)<.035) return;
 		const owner = 'bot';
 		const account = this.exchange.balance(owner);
 		const side = bias>0 ? 'buy' : 'sell';
 		if(this.sidecar.at(this.tick)?.side===side) return;
+		if(live){
+			const result=this.liquidity.decide(this.exchange,this.tick,owner,side,this.exchange.price??this.config.reference,bias,this.attentionMemory);
+			if(result)this.agentFills(owner,result);
+			return;
+		}
 		const amount = 1+Math.floor(this.config.depth*Math.min(.4,Math.abs(bias))*this.botRandom());
 		const quantity = side==='sell' ? Math.min(amount,account.shares) : amount;
 		if (!quantity || (side==='buy' && !account.cash)) return;
@@ -376,7 +414,7 @@ export class Simulation {
 		this.agentFills(owner,receipt);
 	}
 
-	private agentFills(owner:Group|'bot',receipt:Receipt) {
+	private agentFills(owner:string,receipt:Receipt) {
 		const filled=receipt.trades.reduce((sum,t)=>sum+t.quantity,0);
 		this.flow.set(owner,(this.flow.get(owner) ?? 0)+filled);
 		this.record(receipt.trades);
@@ -389,7 +427,8 @@ export class Simulation {
 			this.convertClosingOrders();
 			this.sidecar.reset();
 		}
-		this.history.advance(this.tick,time?.day??Math.floor(this.tick/25),time && (this.coin || time.phase==='장중' || time.phase==='시간외') ? this.exchange.price : null);
+		this.history.advance(this.tick,time?.day??Math.floor(this.tick/25),time && (this.coin || time.phase==='장중' || time.phase==='시간외') ? this.exchange.price ?? this.config.reference : null);
+		let passiveOnly=false;
 		const opening = !this.open && time?.phase==='장중';
 		if (time) {
 			this.changePhase(time);
@@ -401,46 +440,53 @@ export class Simulation {
 				const peak=time.phase==='장중' ? 1+2*Math.exp(-time.progress*15)+1.5*time.progress**10 : 1.65;
 				this.activity*=.96;
 				const chance=Math.min(.95,(base+(signal.attention??0)*.44+this.activity)*peak);
-				if (!opening && this.exchange.price!==null && this.participation()>=chance) return;
-				this.activity=Math.min(.09,this.activity+.004);
+				passiveOnly=!opening && this.exchange.price!==null && this.participation()>=chance;
+				if(passiveOnly && !this.liquidity.needsQuotes(this.exchange,this.tick))return;
+				if(!passiveOnly)this.activity=Math.min(.09,this.activity+.004);
 			}
 		}
 		if (!this.open) return;
 		const { reference, depth, spread } = this.config;
 		const price = this.exchange.price ?? reference;
 		const request = () => String(++this.serial);
-		const maker = this.exchange.account('maker');
-		for (const order of maker.orders)
-			this.exchange.dispatchAgent('maker', { type: 'cancel', requestId: request(), orderId: order.id });
-
-		// Requote around the last execution, shading quotes to reduce inventory risk.
-		const skew = Math.trunc((maker.shares - this.config.agentShares) / (depth * 40));
 		const distance = spread * (this.coin ? 1 : tickSize(price));
-		const center = Math.max(distance + 1, price - (this.coin ? 1 : tickSize(price)) * Math.max(-0.25, Math.min(0.25, skew)));
-		for (const side of ['buy','sell'] as const) {
-			const target = center + (side === 'buy' ? -distance : distance);
-			const direction = side === 'buy' ? -1 : 1;
-			let limitPrice = this.coin ? Math.round(target) : target % tickSize(target) ? nextPrice(target, direction) : target;
-			for (let level = 0; level < this.config.levels; level++) {
-				const balance = this.exchange.balance('maker');
-				const capacity = side === 'buy'
-					? Math.floor((balance.cash - balance.reservedCash) / limitPrice)
-					: balance.shares - balance.reservedShares;
-				const quantity = Math.min(depth, capacity);
-				if (!quantity) break;
-				this.record(this.exchange.dispatchAgent('maker', {
-					requestId: request(), type: 'limit', side, limitPrice, quantity
-				}).trades);
-				if (limitPrice === 1 && direction === -1) break;
-				limitPrice = this.coin ? limitPrice + direction : nextPrice(limitPrice, direction);
+		if(time){
+			this.liquidity.maintain(this.exchange,this.tick,price,signal.attention??0,trades=>this.record(trades));
+		}else{
+			const maker = this.exchange.account('maker');
+			for (const order of maker.orders)
+				this.exchange.dispatchAgent('maker', { type: 'cancel', requestId: request(), orderId: order.id });
+
+			// Requote around the last execution, shading quotes to reduce inventory risk.
+			const skew = Math.trunc((maker.shares - this.config.agentShares) / (depth * 40));
+			const center = Math.max(distance + 1, price - (this.coin ? 1 : tickSize(price)) * Math.max(-0.25, Math.min(0.25, skew)));
+			for (const side of ['buy','sell'] as const) {
+				const target = center + (side === 'buy' ? -distance : distance);
+				const direction = side === 'buy' ? -1 : 1;
+				let limitPrice = this.coin ? Math.round(target) : target % tickSize(target) ? nextPrice(target, direction) : target;
+				for (let level = 0; level < this.config.levels; level++) {
+					const balance = this.exchange.balance('maker');
+					const capacity = side === 'buy'
+						? Math.floor((balance.cash - balance.reservedCash) / limitPrice)
+						: balance.shares - balance.reservedShares;
+					const quantity = Math.min(depth, capacity);
+					if (!quantity) break;
+					this.record(this.exchange.dispatchAgent('maker', {
+						requestId: request(), type: 'limit', side, limitPrice, quantity
+					}).trades);
+					if (limitPrice === 1 && direction === -1) break;
+					limitPrice = this.coin ? limitPrice + direction : nextPrice(limitPrice, direction);
+				}
 			}
+
 		}
 
 		for (const id of this.waiting.keys()) {
 			if (this.journal.get(id)?.waiting === '개장') this.ready.push(id);
 		}
 		this.drain();
-		if (opening) return;
+		if (opening || passiveOnly) return;
+		const book=time?this.indicators():null;
 		const pressure = signal.pressure ?? 0;
 		const attention = signal.attention ?? 0;
 		const confusion = signal.confusion ?? 0;
@@ -455,14 +501,14 @@ export class Simulation {
 			const drift = (this.slowPrice-price)/(distance*18);
 			// Contrarian, news follower, portfolio rebalancer, and short-term trader.
 			switch (this.strategy) {
-				case 0: if (time%11===0) this.tradeBot(drift); break;
-				case 1: if (time%7===0) this.tradeBot(this.delayedMood+this.trend/(distance*12)); break;
+				case 0: if (time%11===0) this.tradeBot(drift,!!book); break;
+				case 1: if (time%7===0) this.tradeBot(this.delayedMood+this.trend/(distance*12),!!book); break;
 				case 2: if (time%13===0) {
 					const inventory = this.exchange.balance('bot').shares;
 					const target = this.config.agentShares*.2;
-					this.tradeBot(gap*.18+(target-inventory)/target);
+					this.tradeBot(gap*.18+(target-inventory)/target,!!book);
 				} break;
-				case 3: if (time%5===0) this.tradeBot(this.trend/(distance*8)-drift*.2); break;
+				case 3: if (time%5===0) this.tradeBot(this.trend/(distance*8)-drift*.2,!!book); break;
 			}
 		}
 
@@ -490,14 +536,29 @@ export class Simulation {
 		} else {
 			owner='retail'; bias=0;
 		}
+		if(book){
+			const trust=book.turnover/(book.turnover+book.cancellations+1);
+			const flow=book.pressure*.22+book.imbalance*trust*.27;
+			if(owner==='value'||owner==='long') bias-=flow*.55;
+			else if(owner==='momentum'||owner==='theme') bias+=flow;
+			else if(owner==='fear') bias+=Math.min(0,flow)-book.volatility*12;
+			else bias+=flow*.28;
+		}
 		const side = this.random() < 0.5 + Math.max(-0.45, Math.min(0.45, bias)) ? 'buy' : 'sell';
-		const balance = this.exchange.balance(owner);
-		const quantity = Math.min(1 + Math.floor(this.random() * depth * (.5 + attention*.18)), side === 'sell' ? balance.shares : depth);
-		if (this.sidecar.at(this.tick)?.side!==side && quantity && (side === 'sell' || balance.cash)) {
-			const result = this.exchange.dispatchAgent(owner, {
-				requestId: request(), type: 'market', quantity, side, maxSpend: balance.cash
-			});
-			this.agentFills(owner,result);
+		if(book){
+			if(this.sidecar.at(this.tick)?.side!==side){
+				const result=this.liquidity.decide(this.exchange,this.tick,owner,side,price,bias,attention);
+				if(result)this.agentFills(owner,result);
+			}
+		}else{
+			const balance = this.exchange.balance(owner);
+			const quantity = Math.min(1 + Math.floor(this.random() * depth * (.5 + attention*.18)), side === 'sell' ? balance.shares : depth);
+			if (this.sidecar.at(this.tick)?.side!==side && quantity && (side === 'sell' || balance.cash)) {
+				const result = this.exchange.dispatchAgent(owner, {
+					requestId: request(), type: 'market', quantity, side, maxSpend: balance.cash
+				});
+				this.agentFills(owner,result);
+			}
 		}
 		this.trend = this.trend * 0.85 + (this.exchange.price ?? price) - price;
 	}

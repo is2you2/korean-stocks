@@ -42,8 +42,16 @@ function session(port) {
             fn(m.event); };
     port.start();
     function request(method, params) { if (closed)
-        return Promise.reject(Error('Module disconnected')); return new Promise((resolve, reject) => { const id = String(++serial), timer = setTimeout(() => { pending.delete(id); reject(Error('Ember request timed out')); }, method === 'open' ? 20000 : 12000); pending.set(id, { resolve, reject, timer }); port.postMessage({ id, method, params }); }); }
-    return { request, chat: { open: () => request('chat:open'), publish: (message) => request('chat:publish', { message }) }, onEvent(fn) { listeners.add(fn); return () => listeners.delete(fn); }, send(to, data) { if (closed)
+        return Promise.reject(Error('Module disconnected')); return new Promise((resolve, reject) => { const id = String(++serial), timer = setTimeout(() => { pending.delete(id); reject(Error('Ember request timed out')); }, (method === 'open' || method === 'open-local' || method === 'join') ? 20000 : 12000); pending.set(id, { resolve, reject, timer }); port.postMessage({ id, method, params }); }); }
+    const input = {
+        get: () => request('input:get'),
+        open: () => request('input:open'),
+    };
+    const sensors = {
+        start: (options = { orientation: true }) => request('sensors:start', options),
+        stop: () => request('sensors:stop'),
+    };
+    return { request, input, sensors, chat: { open: () => request('chat:open'), publish: (message) => request('chat:publish', { message }) }, onEvent(fn) { listeners.add(fn); return () => listeners.delete(fn); }, send(to, data) { if (closed)
             return false; port.postMessage({ id: 'send-' + (++serial), method: 'send', params: { to, data } }); return true; }, dispose() { if (closed)
             return; port.postMessage({ id: 'close-' + (++serial), method: 'close' }); closed = true; port.close(); for (const job of pending.values()) {
             clearTimeout(job.timer);

@@ -3,15 +3,20 @@
 	import { windows } from './engine/history.ts';
 	import type { Simulation } from './engine/simulation.ts';
 
-	let { bars, average, period, sales, unit, hidden = $bindable([]) }: {
+	let { bars, average, period, sales, unit, replay, hidden = $bindable([]) }: {
 		bars: ReturnType<Simulation['snapshot']>['candles'];
 		average: number;
 		period: string;
 		sales: [number,number][];
 		unit: string;
+		replay?: { day:number; price:number; side:string };
 		hidden: number[];
 	} = $props();
-	const pitch = 18;
+	const spacing = [4,6,9,13,18,24,32,44,60];
+	let zoom = $state(4);
+	const step = $derived(spacing[zoom]);
+	const bodyWidth = $derived(Math.round(step*.56));
+	let previousStep = spacing[4];
 	let viewport = $state<HTMLDivElement>();
 	let width = $state(0);
 	let offset = $state(0);
@@ -19,8 +24,7 @@
 	let previousStart = 0;
 	const first = $derived(bars[0]?.start ?? 0);
 	const last = $derived(bars.at(-1)?.start ?? 0);
-	const contentWidth = $derived(Math.max(width, bars.length * pitch));
-	const step = $derived(Math.min(28, contentWidth / Math.max(1, bars.length)));
+	const contentWidth = $derived(Math.max(width, bars.length * step));
 	const padding = $derived(contentWidth - step * bars.length);
 	const startIndex = $derived(Math.max(0,Math.floor((offset-padding)/step)));
 	const endIndex = $derived(Math.ceil((offset+width-padding)/step));
@@ -36,10 +40,30 @@
 	const y = (price:number) => high === low ? 88 : 10 + 156 * Math.max(0,Math.min(1,(high-price)/(high-low)));
 	const format = (value:number) => value.toLocaleString('ko-KR',{maximumFractionDigits:2});
 
+	const marked=$derived(replay ? bars.findIndex(b=>b.start===replay.day) : -1);
+	$effect(()=>{
+		if(replay && marked>=0 && width)scrollToPrice(padding+step*(marked+.5)-width/2);
+	});
+
 	function scrollToPrice(left:number) {
 		if (!viewport || !viewport.clientWidth) return;
 		viewport.scrollLeft = left;
 		readPosition();
+	}
+	function scrollWithWheel(event:WheelEvent) {
+		if (!viewport || event.ctrlKey || event.metaKey || event.shiftKey || !event.cancelable) return;
+		const {deltaMode,deltaX,deltaY}=event;
+		if (Math.abs(deltaY)<=Math.abs(deltaX)) return;
+		const {scrollLeft,scrollWidth,clientWidth}=viewport;
+		if (scrollWidth<=clientWidth) return;
+		event.preventDefault();
+		// Fractional grid widths can leave a pixel of overflow at the right edge.
+		const atEdge=deltaY<0 ? scrollLeft<=0 : scrollLeft+clientWidth>=scrollWidth-1;
+		const page=atEdge ? window.innerHeight : clientWidth;
+		const unit=deltaMode===WheelEvent.DOM_DELTA_LINE ? step
+			: deltaMode===WheelEvent.DOM_DELTA_PAGE ? page : 1;
+		if (atEdge) window.scrollBy(0,deltaY*unit);
+		else scrollToPrice(scrollLeft+deltaY*unit);
 	}
 	function readPosition() {
 		if (!viewport?.clientWidth) return;
@@ -50,11 +74,14 @@
 		if (!viewport || !width) return;
 		const start = first;
 		const end = contentWidth;
+		const nextStep = step;
 		const stride = bars.length > 1 ? bars[1].start - start : 1;
 		untrack(() => {
 			// Keep the same historical candle in view when the oldest one expires.
 			const removed = Math.max(0, (start - previousStart) / stride);
-			scrollToPrice(live ? end : offset - removed * pitch);
+			const middle = (offset + width/2) / previousStep;
+			scrollToPrice(live ? end : (middle - removed) * nextStep - width/2);
+			previousStep = nextStep;
 			previousStart = start;
 		});
 	});
@@ -62,8 +89,10 @@
 
 <div class="tools">
 	<span>{period}봉 · {live ? '최신' : (last-(visible.at(-1)?.start ?? last))+'봉 전'}</span>
-	<button aria-label="이전 차트" disabled={offset<1} onclick={()=>scrollToPrice(offset-width*.75)}>←</button>
-	<button aria-label="다음 차트" disabled={live} onclick={()=>scrollToPrice(offset+width*.75)}>→</button>
+	<button class="zoom" aria-label="차트 축소" title="축소 · 더 많은 봉 보기"
+		disabled={zoom===0 || contentWidth<=width} onclick={()=>zoom--}>−</button>
+	<button class="zoom" aria-label="차트 확대" title="확대 · 더 적은 봉 보기"
+		disabled={zoom===spacing.length-1} onclick={()=>zoom++}>+</button>
 	<button disabled={live} onclick={()=>scrollToPrice(contentWidth)}>최신</button>
 </div>
 <div class="averages">
@@ -74,7 +103,7 @@
 			style:color={'var(--ma'+n+')'} title={n+'봉 이동평균'}>{n}</button>
 	{/each}
 </div>
-<div class="scroll" bind:this={viewport} bind:clientWidth={width} onscroll={readPosition}>
+<div class="scroll" bind:this={viewport} bind:clientWidth={width} onscroll={readPosition} onwheel={scrollWithWheel}>
 	<svg width={contentWidth} height="244" role="img" aria-label="캔들, 종가 이동평균선 및 거래량 차트">
 		<line x1="0" x2="100%" y1="179" y2="179" stroke="var(--muted)" opacity=".45"/>
 		{#each drawn as bar,i (bar.start)}
@@ -82,9 +111,9 @@
 			<g stroke={!bar.volume?'var(--muted)':bar.close>=bar.open?'var(--candle-up)':'var(--candle-down)'}>
 				<title>시가 {format(bar.open)} · 고가 {format(bar.high)} · 저가 {format(bar.low)} · 종가 {format(bar.close)} · 거래량 {format(bar.volume)}</title>
 				<line x1={x} x2={x} y1={y(bar.high)} y2={y(bar.low)}/>
-				<line stroke-width="10" x1={x} x2={x} y1={y(Math.max(bar.open,bar.close))} y2={y(Math.min(bar.open,bar.close))+1}/>
+				<line stroke-width={bodyWidth} x1={x} x2={x} y1={y(Math.max(bar.open,bar.close))} y2={y(Math.min(bar.open,bar.close))+1}/>
 				{#if bar.volume}
-					<line class="volume" stroke-width="10" opacity=".72" x1={x} x2={x} y1="241" y2={241-Math.max(1,Math.min(56,56*bar.volume/maxVolume))}/>
+					<line class="volume" stroke-width={bodyWidth} opacity=".72" x1={x} x2={x} y1="241" y2={241-Math.max(1,Math.min(56,56*bar.volume/maxVolume))}/>
 				{/if}
 			</g>
 		{/each}
@@ -98,6 +127,11 @@
 					stroke-width="1.7" stroke-linejoin="round" pointer-events="none"/>
 			{/if}
 		{/each}
+		{#if replay && marked>=0}
+			{@const x=padding+step*(marked+.5)}
+			<line x1={x} x2={x} y1="0" y2="244" stroke="var(--accent)" stroke-dasharray="4 3"/>
+			<circle cx={x} cy={y(replay.price)} r="6" fill={replay.side==='매수'?'var(--rise)':'var(--fall)'} stroke="var(--panel)" stroke-width="2"/>
+		{/if}
 		{#each sales as [price,quantity],i (price)}
 			<line class="sale" x1="0" x2="100%" y1={y(price)} y2={y(price)} stroke-width="1.7" stroke-dasharray="3 3">
 				<title>매도 {i+1} · {format(price)}원 × {format(quantity)}{unit}</title>
@@ -108,6 +142,9 @@
 		{/if}
 	</svg>
 </div>
+{#if replay && marked<0}
+	<p>최근 240일봉의 범위를 벗어난 체결입니다.</p>
+{/if}
 <div class="legend">
 	<span>고가 {format(Math.max(0,...visible.map(b=>b.high)))} · 저가 {format(visible.length?Math.min(...visible.map(b=>b.low)):0)}</span>
 	<span>종가 {format(visible.at(-1)?.close ?? 0)}</span>
@@ -125,6 +162,7 @@
 <style>
 	.tools,.legend{display:flex;align-items:center;flex-wrap:wrap;gap:6px;color:var(--muted);font-size:14px}
 	.tools span{margin-right:auto}
+	.tools .zoom{font-size:20px;line-height:1;width:38px;height:38px;padding:0}
 	button{border:0;background:var(--control);border-radius:8px;padding:9px 12px;cursor:pointer;color:var(--text)}
 	button:disabled{opacity:.5;cursor:default}
 	.scroll{overflow-x:auto;overscroll-behavior-x:contain;margin:10px 0}

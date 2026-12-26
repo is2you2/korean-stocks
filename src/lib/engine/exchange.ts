@@ -26,11 +26,45 @@ export type Receipt = Readonly<{
 const positive = (n: unknown): n is number => Number.isSafeInteger(n) && Number(n) > 0;
 const reject = (reason: string): Receipt => ({ status: 'rejected', reason, trades: [] });
 
+// One sorted entry per price, insertion order within a level is time priority.
+class Queue {
+	private prices:number[]=[];
+	private levels=new Map<number,Map<number,Order>>();
+	private index=new Map<number,Order>();
+	private sign:number;
+	constructor(side:Side){ this.sign=side==='buy'?-1:1; }
+	*[Symbol.iterator](){
+		for(const price of this.prices) yield* this.levels.get(price)!.values();
+	}
+	get best(){ return this.levels.get(this.prices[0])?.values().next().value; }
+	get(id:number){return this.index.get(id)}
+	add(order:Order){
+		const {price,id}=order;
+		if(!this.levels.has(price)){
+			const i=this.prices.findIndex(p=>this.sign*(p-price)>0);
+			this.prices.splice(i<0?this.prices.length:i,0,price);
+			this.levels.set(price,new Map());
+		}
+		this.levels.get(price)!.set(id,order);
+		this.index.set(id,order);
+	}
+	remove(order:Order){
+		const {price,id}=order;
+		const level=this.levels.get(price)!;
+		level.delete(id);
+		this.index.delete(id);
+		if(!level.size){
+			this.levels.delete(price);
+			this.prices.splice(this.prices.indexOf(price),1);
+		}
+	}
+}
+
 // One instrument. Balances include reservations. Aggregate supply bounds every account.
 export class Exchange {
 	private accounts = new Map<string, Account>();
 	private receipts = new Map<string, Map<string, Receipt>>();
-	private book: Record<Side, Order[]> = { buy: [], sell: [] };
+	private book = { buy: new Queue('buy'), sell: new Queue('sell') };
 	private sequence = 0;
 	private parked = new Map<number, Order>();
 	private lastPrice: number | null = null;
@@ -53,6 +87,18 @@ export class Exchange {
 		}
 	}
 
+	// Transfer an existing investor's cash into a cross-instrument account.
+	register(id:string,wallet:Wallet,contribution:number){
+		const donor=this.accounts.get('retail')!.wallet;
+		if(this.accounts.has(id) || !Number.isSafeInteger(contribution) || contribution<0 ||
+			donor.cash-donor.reservedCash<contribution) throw Error('Invalid fund allocation');
+		donor.cash-=contribution;
+		wallet.cash+=contribution;
+		this.accounts.set(id,{wallet,shares:0,reservedShares:0,averagePrice:0});
+		this.receipts.set(id,new Map());
+	}
+	get twoSided(){return !!this.book.buy.best && !!this.book.sell.best}
+	resting(id:number){return this.book.buy.get(id)??this.book.sell.get(id)}
 	get price() { return this.lastPrice; }
 
 	// Agents need balances, not a copy of every resting order.
@@ -88,7 +134,7 @@ export class Exchange {
 			for (const order of this.book[side]) {
 				this.reserve(order,-order.remaining);
 			}
-			this.book[side]=[];
+			this.book[side]=new Queue(side);
 		}
 	}
 
@@ -148,11 +194,9 @@ export class Exchange {
 			if (!o.price) cancelled.push(o.id);
 			else {
 				this.reserve(o,o.remaining);
-				this.book[o.side].push(o);
+				this.book[o.side].add(o);
 			}
 		}
-		for (const side of ['buy','sell'] as const)
-			this.book[side].sort((a,b)=>(side==='buy'?b.price-a.price:a.price-b.price)||a.id-b.id);
 		return {trades,cancelled};
 	}
 
@@ -168,7 +212,8 @@ export class Exchange {
 	}
 
 	// Local agents generate commands once. Only external requests require replay storage.
-	dispatchAgent(owner: 'maker' | Group | 'bot', command: Command, auction=false): Receipt {
+	dispatchAgent(owner: string, command: Command, auction=false): Receipt {
+		if(!this.accounts.has(owner)) return reject('Unknown investor');
 		return this.execute(owner, command, auction, undefined, auction);
 	}
 
@@ -220,9 +265,9 @@ export class Exchange {
 				return { status:'cancelled', orderId:parked.id, remaining:parked.remaining, trades:[] };
 			}
 			for (const queue of Object.values(this.book)) {
-				const index = queue.findIndex(o => o.id === c.orderId && o.owner === owner);
-				if (index < 0) continue;
-				const [order] = queue.splice(index, 1);
+				const order=queue.get(c.orderId);
+				if(!order || order.owner!==owner) continue;
+				queue.remove(order);
 				this.reserve(order, -order.remaining);
 				return { status: 'cancelled', orderId: order.id, remaining: order.remaining, trades: [] };
 			}
@@ -263,8 +308,9 @@ export class Exchange {
 		const opposite = this.book[buying ? 'sell' : 'buy'];
 		let remaining = quantity;
 		let reason: string | undefined;
-		while (remaining && opposite.length) {
-			const maker = opposite[0];
+		while (remaining) {
+			const maker = opposite.best;
+			if (!maker) break;
 			const price = maker.price;
 			if (limit !== undefined && (buying ? price > limit : price < limit)) break;
 			if (maker.owner === owner) {
@@ -281,17 +327,14 @@ export class Exchange {
 			if (buying) budget -= cost;
 			remaining -= amount;
 			maker.remaining -= amount;
-			if (!maker.remaining) opposite.shift();
+			if (!maker.remaining) opposite.remove(maker);
 			trades.push({ price, quantity: amount, buyOrderId: buying ? id : maker.id, sellOrderId: buying ? maker.id : id });
 		}
 
 		if (remaining && limit !== undefined && !reason) {
 			const order = { id, owner, side, price: limit, remaining };
 			this.reserve(order, remaining);
-			const queue = this.book[side];
-			// Insert after all equal prices for FIFO priority.
-			const index = queue.findIndex(o => buying ? o.price < limit : o.price > limit);
-			queue.splice(index < 0 ? queue.length : index, 0, order);
+			this.book[side].add(order);
 			return { status: 'open', orderId: id, remaining, trades };
 		}
 		return { status: remaining ? 'cancelled' : 'filled', orderId: id, remaining, trades, reason };

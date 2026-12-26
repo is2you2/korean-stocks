@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
+	import MarketPreview from '#lib/MarketPreview.svelte';
 	import PriceChart from '#lib/PriceChart.svelte';
 	import { tickSize, nextPrice } from '#lib/engine/tick.ts';
 	import { rules } from '#lib/engine/risk.ts';
@@ -75,6 +76,7 @@
 
 	function choose(i: number) {
 		if (i !== index) {
+			replay=undefined;
 			reviewingSale = false;
 			index = i;
 			refresh();
@@ -95,9 +97,9 @@
 	let favorites = $state<string[]>([]);
 	let favorite = $derived(favorites.includes(listing.id));
 	const favoriteKey = (id: string) => 'korean-stocks:favorite:' + id;
-	function loadMarket(nextSeed:number) {
+	function loadMarket(nextSeed:number,preview=false) {
 		seed = nextSeed;
-		game = createSessionGame(seed, lengths,sessionLimit);
+		game = preview ? createSessionGame(seed) : createSessionGame(seed, lengths,sessionLimit);
 		listings = game.instruments;
 		economy = game.snapshot();
 		index = 0;
@@ -111,13 +113,15 @@
 			return;
 		}
 		if (invalidSeed || badTime) return;
-		if (sessionLimit || (customSeed ?? seed) !== seed || phases.some(key=>lengths[key]!==durations[key])) loadMarket(customSeed ?? seed);
+		if (sessionLimit || (customSeed ?? initialSeed) !== seed || phases.some(key=>lengths[key]!==durations[key])) loadMarket(customSeed ?? initialSeed);
+		choose(previewIndex);
 		started = true;
 		phase = 'playing';
 		window.scrollTo(0,0);
 	}
 	onMount(() => {
-		loadMarket(randomSeed());
+		initialSeed=randomSeed();
+		loadMarket(initialSeed);
 		try { favorites = listings.filter(item => localStorage.getItem(favoriteKey(item.id)) === 'true').map(item => item.id); }
 		catch { /* Storage may be unavailable inside an iframe. */ }
 	});
@@ -149,6 +153,16 @@
 	});
 	let portfolio = $state<HTMLDialogElement>();
 	let sellPanel = $state<HTMLElement>();
+	let replay = $state<{name:string;fund:string;day:number;side:string;price:number;quantity:number}>();
+	let chartPanel = $state<HTMLDivElement>();
+	async function inspectFill(fill:NonNullable<typeof replay>){
+		period='일';
+		chartFor(listings.find(item=>item.name===fill.name)!.id);
+		refresh();
+		replay=fill;
+		await tick();
+		chartPanel?.scrollIntoView({block:'center'});
+	}
 	let reviewingSale = $state(false);
 	let holdings = $derived(quotes.flatMap(({price,position},i) => {
 		if (!position.shares) return [];
@@ -278,28 +292,34 @@
 		if (i === index) message = notice;
 		refresh();
 	}
-	let bars = $derived(market.candles.slice(-21));
-	let high = $derived(Math.max(...bars.map(b=>b.high))+2);
-	let low = $derived(Math.min(...bars.map(b=>b.low))-2);
-	const y = (value:number) => 250*(high-value)/(high-low)+10;
+	let previewIndex=$state(1);
+	let initialSeed=$state(42);
+	$effect(()=>{
+		const target=customSeed ?? initialSeed;
+		if(started || invalidSeed || target===seed)return;
+		const timer=setTimeout(()=>loadMarket(target,true),350);
+		return ()=>clearTimeout(timer);
+	});
 </script>
 
 <svelte:head><title>가상 거래소 · {listing.name}</title></svelte:head>
 <main>
 	{#if phase === 'menu'}
 		<section class="menu">
-			<small>메인 메뉴</small>
-			<h1>가상 거래소</h1>
-			<svg viewBox="0 0 420 270" aria-hidden="true">
-				{#each bars as bar,i}
-					<g stroke={bar.close>=bar.open?'var(--candle-up)':'var(--candle-down)'}>
-						<line x1={i*20+10} x2={i*20+10} y1={y(bar.high)} y2={y(bar.low)}/>
-						<line stroke-width="10" x1={i*20+10} x2={i*20+10} y1={y(Math.max(bar.open,bar.close))} y2={y(Math.min(bar.open,bar.close))+1}/>
-					</g>
-				{/each}
-			</svg>
-			<p>주식 {listings.length-coinCount}종 · 코인 {coinCount}종 · {!started ? '시작 자금' : '보유 현금'} {won(account.cash)}원</p>
-			<p>목표 순현금 1억 원 · 보유 자산 매도와 채무 상환 후 달성</p>
+			<div class="overview">
+				<div class="menuTitle">
+					<h1>가상 거래소</h1>
+					<small>주식 {listings.length-coinCount}종 · 코인 {coinCount}종</small>
+				</div>
+				<MarketPreview {listings} bind:chosen={previewIndex} current={started?index:null}/>
+			</div>
+			<div class="setup">
+			<h2>{!started?'새 경기':'진행 중인 경기'}</h2>
+			<div class="capital">
+				<div><small>{!started?'시작 자금':'보유 현금'}</small><strong>{won(account.cash)}원</strong></div>
+				<div><small>목표 순현금</small><strong>1억 원</strong></div>
+			</div>
+			<p>보유 자산 매도와 채무 상환 후 목표를 확정합니다.</p>
 			{#if !started}
 				<select aria-label="경기 길이" bind:value={sessionLimit}>
 					<option value={0}>자유 시장 · 무제한</option>
@@ -334,7 +354,8 @@
 				<button onclick={()=>{if (window.confirm('현재 경기와 거래 내역을 지우고 새 경기를 준비할까요?')) window.location.reload()}}>새 경기 준비</button>
 			{/if}
 			<button disabled>멀티플레이 · 준비 중</button>
-			<p>{!started ? '장전 예약부터 시작합니다. 한 세션은 한 계절, 가상 3개월입니다.' : '메인 메뉴에서는 시장이 멈춥니다.'}</p>
+			<p>{!started ? '장전 예약부터 시작합니다. 한 계절은 가상 3개월입니다.' : '메인 메뉴에서는 시장이 멈춥니다.'}</p>
+			</div>
 		</section>
 	{:else}
 	<div>
@@ -350,6 +371,24 @@
 			<h2>평가 순자산 {won(risk.equity)}원</h2>
 			<p>현금 {won(account.cash)}원 · 보유 평가액 {won(risk.equity-account.cash+risk.debt)}원 · 채무 {won(risk.debt)}원</p>
 			<small>마지막 체결가 기준 · 미체결 주문 취소 완료</small>
+			{#if economy.report}
+				<div class="report">
+					<h2>시장 결산 · 독립 투자자</h2>
+					<p>투자자별 최근 체결 80건입니다. 체결을 누르면 해당 종목의 일봉으로 이동합니다.</p>
+					{#each economy.report as fund}
+						<details>
+							<summary>{fund.name} · {fund.status} · {signed(Math.round((fund.equity/fund.initial-1)*10000)/100)}% · 체결 {won(fund.trades)}건</summary>
+							<p>초기 자금 {won(fund.initial)}원 · 순자산 {won(fund.equity)}원 · 채무 {won(fund.debt)}원</p>
+							<p>누적 거래대금 {won(fund.turnover)}원 · 반대매매 {fund.liquidations}회</p>
+							<div class="feed">
+								{#each fund.fills as fill}
+									<button class="fill" onclick={()=>inspectFill({...fill,fund:fund.name})}>{dateLabel(fill.day)} · {fill.name} {fill.side} {won(fill.quantity)}주 × {won(fill.price)}원 ›</button>
+								{/each}
+							</div>
+						</details>
+					{/each}
+				</div>
+			{/if}
 		</section>
 	{:else}
 	<div class="session">
@@ -494,14 +533,17 @@
 	</button>
 	<div class="grid">
 		<section class="market" class:hiddenMobile={tab==='주문' || tab==='종목'}>
-			<div class="chartPanel" class:hiddenMobile={tab!=='차트'}>
+			<div bind:this={chartPanel} class="chartPanel" class:hiddenMobile={tab!=='차트'}>
 			{#key listing.id}
 				<div class="periods">
 					{#each periods as key}
 						<button class:active={key===period} aria-pressed={key===period} onclick={()=>{period=key;refresh()}}>{key}</button>
 					{/each}
 				</div>
-				{#key period}<PriceChart {sales} {unit} bind:hidden={hiddenAverages} bars={market.candles} average={account.averagePrice} {period}/>{/key}
+				{#if replay && period==='일'}
+					<div class="pair"><small>{replay.fund} · {dateLabel(replay.day)} · {replay.side} {won(replay.quantity)}주 × {won(replay.price)}원</small><button class="close" onclick={()=>replay=undefined}>표시 해제</button></div>
+				{/if}
+				{#key period}<PriceChart replay={period==='일'?replay:undefined} {sales} {unit} bind:hidden={hiddenAverages} bars={market.candles} average={account.averagePrice} {period}/>{/key}
 			{/key}
 			</div>
 			<div class="book" class:hiddenMobile={tab!=='호가'}>
@@ -815,9 +857,29 @@
 		.instrument .favorite::before{content:'☆';font-size:18px}
 		.instrument .favorite[aria-pressed=true]::before{content:'★'}
 	}
-	.menu{max-width:420px;margin:10vh auto;text-align:center}
-	.menu button{width:100%;font-weight:700;margin-top:12px}
-	.menu svg{margin:16px 0}
+	section.menu{max-width:1000px;margin:clamp(8px,8vh,96px) auto;display:grid;grid-template-columns:1.42fr 1fr;padding:0;box-shadow:0 18px 50px #0b28400b}
+	.overview,.setup{min-width:0;padding:clamp(20px,3vw,36px)}
+	.overview{align-self:center}
+	.menuTitle{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;margin-bottom:24px}
+	.menu h1{font-size:26px;margin:0;letter-spacing:-1px}
+	.setup{border-left:1px solid var(--border);align-self:stretch;display:flex;flex-direction:column;justify-content:center}
+	.setup h2{font-size:20px;margin:0 0 16px}
+	.capital{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}
+	.capital strong{display:block;margin-top:4px;font-size:18px}
+	.capital div:last-child{text-align:right;color:var(--accent)}
+	.menu p{line-height:1.55;font-size:13px;word-break:keep-all;margin:10px 0}
+	.menu p:last-child{margin-bottom:0}
+	.menu summary{font-size:14px;padding:10px 0}
+	.menu button{width:100%;font-weight:700;margin-top:10px}
+	@media(max-width:840px){
+		section.menu{grid-template-columns:1fr;max-width:490px;margin:0 auto}
+		.overview,.setup{padding:16px}
+		.menuTitle{margin-bottom:14px}
+		.menu h1{font-size:21px}
+		.setup{border-left:0;border-top:1px solid var(--border)}
+		.setup h2{display:none}
+		.capital strong{font-size:16px}
+	}
 	summary{cursor:pointer;color:var(--accent);padding:8px}
 	#price{appearance:textfield;min-width:0}
 	#price::-webkit-inner-spin-button{appearance:none}
@@ -832,7 +894,6 @@
 	h2:first-child{margin-top:0}
 	small,span,p,label{color:var(--muted);font-size:14px}
 	b{font-size:32px}
-	svg{width:100%;background:repeating-linear-gradient(var(--grid) 0 1px, transparent 1px 25%)}
 	button,input{font:inherit;color:inherit;background:var(--control);border:0;border-radius:8px;padding:12px}
 	button{cursor:pointer}
 	button:where(:enabled:hover),.active{background:var(--selected)}
@@ -959,4 +1020,7 @@
 	.grid .types{gap:4px}
 	.grid .types button{padding:10px 3px;font-size:14px;white-space:nowrap}
 	.grid .types button:nth-child(2):not(:last-child){flex:1.65}
+	.fill{display:block;text-align:left;margin:4px 0;font-size:14px;width:100%}
+	.report{grid-column:1/-1;min-width:0}
+	.report details{border-top:1px solid var(--border);padding:4px 0}
 </style>

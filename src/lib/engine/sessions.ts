@@ -1,3 +1,5 @@
+import { createFunds } from './funds.ts';
+import { MarketNews } from './tape.ts';
 import { Economy } from './economy.ts';
 import { createMarket } from './market.ts';
 import { MarginAccount } from './risk.ts';
@@ -32,13 +34,18 @@ export function createSessionGame(seed=defaults.seed, settings=durations, limit=
 		state=economy.snapshot();
 	}
 	for(const {sim,depth} of instruments) sim.seedHistory(depth>=30 ? 3 : depth>=15 ? 2 : 1,firstDay-180);
-	const warmup=600;
+	// Two seasons of trades at the normal simulation density, independent of
+	// user-selected clock speeds so the same seed always opens the same way.
+	const seasonTicks=durations.장중*hz;
+	const warmup=seasonTicks*2;
 	for(let tick=0;tick<warmup;tick++) {
 		advanceTo(firstDay-180+Math.floor(180*tick/warmup));
-		const time={phase:'장중' as const,progress:tick/warmup,day:state.day};
+		const time={phase:'장중' as const,progress:(tick%seasonTicks)/seasonTicks,day:state.day};
 		instruments.forEach(({sim},i)=>sim.step(state.companies[i],time));
 	}
 
+	const funds=createFunds(instruments,seed);
+	const tape=new MarketNews();
 	const startDay=()=>firstDay+(session-1)*seasonDays;
 	function finish() {
 		finished=true;
@@ -59,6 +66,7 @@ export function createSessionGame(seed=defaults.seed, settings=durations, limit=
 	}
 
 	function prepare() {
+		tape.reset();
 		advanceTo(startDay());
 		instruments.forEach((item,i)=>{
 			item.opening=item.sim.summary().price;
@@ -95,13 +103,22 @@ export function createSessionGame(seed=defaults.seed, settings=durations, limit=
 		margin.check(period,phase==='장중' && elapsed>0,phase==='장중' && !elapsed);
 		const time={phase,progress,day:state.day};
 		instruments.forEach(({sim},i)=>sim.step(state.companies[i],time));
+		if(phase==='장중'){
+			funds.step(state.day,session);
+			if(elapsed%25===0)tape.observe(state.day,instruments.filter(i=>!i.coin).map(({id,name,sim})=>{
+				const {price,volume,sidecar}=sim.summary();
+				return {id,name,price,volume,halt:sidecar?.side};
+			}));
+		}
 		margin.check(period,phase==='장중');
 	}
 	function snapshot() {
 		return { finished,won,season:seasons[(session-1)%4],session,phase,open:phase==='장중',remaining:Math.ceil(seconds[phase]-elapsed/hz),
-			fraction:elapsed/(seconds[phase]*hz),day:state.day,news:state.news,
+			fraction:elapsed/(seconds[phase]*hz),day:state.day,
+			news:[...tape.articles,...state.news].sort((a,b)=>b.day-a.day).slice(0,60),
+			report:finished?funds.report():null,
 			companies:state.companies.map(({outlook,sentiment,pressure,attention,confusion,...financials})=>financials) };
 	}
-	return { instruments,claim,step,snapshot,risk:()=>margin.snapshot(),repay:()=>finished?0:margin.repay(),
+	return { instruments,claim,step,loanReserve:funds.reserve,snapshot,risk:()=>margin.snapshot(),repay:()=>finished?0:margin.repay(),
 		marginBuy:(index:number,quantity:number,requestId:string)=>margin.buy(index,quantity,requestId,session,phase==='장중') };
 }

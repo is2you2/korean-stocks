@@ -208,3 +208,16 @@ test('claim requires cash and no outstanding orders or investments',()=>{
 		defaults.playerCash=initial;
 	}
 });
+
+test('preview history is independent of clock settings and ends at the opening reference',()=>{
+	const standard=createSessionGame(42);
+	const custom=createSessionGame(42,short,1);
+	for(const [i,{opening,sim}] of standard.instruments.entries()){
+		const bars=sim.snapshot('일').candles.slice(-45);
+		assert.equal(bars.at(-1).start,standard.snapshot().day-1);
+		assert.equal(bars.at(-1).close,opening);
+		assert.deepEqual(bars,custom.instruments[i].sim.snapshot('일').candles.slice(-45));
+		assert.ok(bars.every(b=>b.averages.every(Number.isFinite)));
+		if(i===1)assert.ok(bars.filter(b=>b.open!==b.close).length>20);
+	}
+});
