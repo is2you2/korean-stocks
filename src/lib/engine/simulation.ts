@@ -24,7 +24,7 @@ export type Instructions = {
 	source?: '미수' | '반대매매';
 };
 type PlayerOrder = Instructions & {
-	waiting?: '개장' | '조건';
+	waiting?: '개장' | 'VI' | '조건';
 	note?: string;
 	id: number;
 	tick: number;
@@ -76,7 +76,7 @@ export class Simulation {
 	}
 
 	private drain() {
-		if (this.draining || !this.open) return;
+		if (this.draining || !this.open || this.regulation.mode) return;
 		this.draining = true;
 		// Each activation consumes one parked order. Trades append to this FIFO.
 		while (this.ready.length) {
@@ -110,7 +110,7 @@ export class Simulation {
 	indicators(){return this.liquidity.read(this.exchange,this.tick)}
 	// Portfolio managers can only submit ordinary orders against the live book.
 	fundTrade(id:string,side:'buy'|'sell',quantity:number,forced=false){
-		if(!this.portfolios.has(id)||this.phase!=='장중'||(!forced && this.sidecar.at(this.tick)?.side===side))return [];
+		if(!this.portfolios.has(id)||this.phase!=='장중'||this.regulation.mode||(!forced && this.sidecar.at(this.tick)?.side===side))return [];
 		const {cash,reservedCash}=this.exchange.balance(id);
 		const result=this.exchange.dispatchAgent(id,{type:'market',requestId:String(++this.serial),side,quantity,maxSpend:cash-reservedCash});
 		this.agentFills(id,result);
@@ -147,12 +147,13 @@ export class Simulation {
 	private activity=0;
 	private participation:()=>number;
 
-	private auctionOrder(signal:MarketSignal) {
+	private auctionOrder(signal:MarketSignal,anchor=this.closePrice) {
 		const {depth,reference}=this.config;
-		const bias=(reference*(1+signal.outlook)-this.closePrice)/this.closePrice;
+		const bias=(reference*(1+signal.outlook)-anchor)/anchor;
 		const interest=Math.max(-.06,Math.min(.06,bias*.5+signal.sentiment*.06+(signal.pressure??0)*.05));
 		const buy=this.participation()<.5+interest*3;
-		const target=Math.max(1,this.closePrice*(1+interest+(this.participation()-.5)*.025));
+		if(this.vi && this.sidecar.at(this.tick)?.side===(buy?'buy':'sell'))return;
+		const target=Math.max(1,anchor*(1+interest+(this.participation()-.5)*.025));
 		const price=Math.max(1,Math.floor(target/tickSize(target))*tickSize(target));
 		this.exchange.dispatchAgent(buy?'value':'retail',{
 			type:'limit',requestId:String(++this.serial),side:buy?'buy':'sell',
@@ -177,7 +178,29 @@ export class Simulation {
 
 	private lastBook?:ReturnType<Exchange['quote']>;
 
-	beginPre(signal:MarketSignal) {
+	private regularTicks=1200;
+	private vi=false;
+	get regulation(){return this.sidecar.status(this.tick)}
+
+	private settleAuction(vi:boolean) {
+		const result=this.exchange.clearAuction(vi ? this.exchange.price??this.closePrice : this.closePrice);
+		this.vi=false;
+		for(const [id] of this.waiting){
+			const order=this.journal.get(id)!;
+			if(order.waiting!==(vi?'VI':'개장'))continue;
+			order.waiting=undefined;
+			this.waiting.delete(id);
+			if(result.cancelled.includes(id)){
+				order.status='cancelled';
+				order.note='단일가 미체결 잔량 취소';
+			}
+			this.revision++;
+		}
+		this.record(result.trades,true);
+	}
+
+	beginPre(signal:MarketSignal,regularTicks=1200) {
+		this.regularTicks=regularTicks;
 		this.sessionMode=true;
 		this.volume=0;
 		this.sessionOpen=null;
@@ -196,16 +219,8 @@ export class Simulation {
 		this.phase=time.phase;
 		if (this.phase==='장중') {
 			this.open=true;
-			const result=this.exchange.clearAuction(this.closePrice);
-			for (const [id] of this.waiting) {
-				const order=this.journal.get(id)!;
-				if (order.waiting!=='개장') continue;
-				order.waiting=undefined;
-				this.waiting.delete(id);
-				if (result.cancelled.includes(id)) order.status='cancelled';
-				this.revision++;
-			}
-			this.record(result.trades,true);
+			this.sidecar.reset(this.tick,this.regularTicks,true);
+			this.settleAuction(false);
 		} else if (this.phase==='시간외') {
 			this.lastBook=this.exchange.quote();
 			this.cancelOrders('장 마감 만료');
@@ -318,8 +333,13 @@ export class Simulation {
 			this.lastTradeTick=this.tick;
 			this.history.trade(price,quantity);
 		}
-		if (trades.length && this.sessionMode && !this.coin && this.phase==='장중')
+		if (trades.length && this.sessionMode && !this.coin && this.phase==='장중') {
 			this.sidecar.observe(this.tick,trades[trades.length-1].price);
+			if(!this.vi && this.regulation.mode==='VI'){
+				this.exchange.beginVolatilityAuction();
+				this.vi=true;
+			}
+		}
 		this.drain();
 	}
 
@@ -333,6 +353,10 @@ export class Simulation {
 		};
 		const conditional = options.take !== undefined || options.stop !== undefined;
 		if (command.type !== 'cancel') {
+			const {mode,creditBlocked}=this.regulation;
+			if(mode==='거래정지')return reject('거래정지 중 · 취소만 가능합니다.');
+			if(mode && options.source)return reject('VI 중 미수 및 반대매매 제한');
+			if(creditBlocked && options.source==='미수')return reject('투자경고·위험 종목 미수 제한');
 			if (options.atClose && (this.coin || !this.sessionMode || this.phase==='시간외' || command.type!=='limit' || conditional))
 				return reject('조건부지정가는 주식 정규장과 개장 예약에만 가능합니다.');
 			if (options.source!=='반대매매' && this.sidecar.at(this.tick)?.side===command.side)
@@ -352,9 +376,9 @@ export class Simulation {
 				return reject('시간외에는 종가 지정가 주문만 가능합니다.');
 			options={...options,note:'시간외 종가'};
 		}
-		const park = !this.open || conditional;
-		const auction=this.sessionMode && !this.open && !conditional;
-		const receipt = this.exchange.dispatch('player', command, park, auction, this.closePrice);
+		const park = !this.open || this.vi || conditional;
+		const auction=this.sessionMode && park && !conditional;
+		const receipt = this.exchange.dispatch('player', command, park, auction, this.vi ? this.exchange.price??this.closePrice : this.closePrice);
 		this.responses.set(command.requestId,receipt);
 		if (receipt.trades.length) this.activity=Math.min(.15,this.activity+.05);
 		if (receipt.status !== 'rejected' && receipt.orderId !== undefined) {
@@ -366,7 +390,7 @@ export class Simulation {
 			} else {
 				if (park) this.waiting.set(id,{...command});
 				this.journal.set(id, {
-					...options, waiting:conditional?'조건':park?'개장':undefined,
+					...options, waiting:conditional?'조건':this.vi?'VI':park?'개장':undefined,
 					id, tick: this.tick, side: command.side, quantity: command.quantity,
 					price: command.type === 'limit' ? command.limitPrice : null,
 					filled: 0, value: 0, status: receipt.status
@@ -385,13 +409,13 @@ export class Simulation {
 
 
 	summary() {
-		return { sidecar:this.sidecar.at(this.tick), elapsedTicks:this.tick-this.lastTradeTick, volume:this.volume, revision: this.revision, price: this.exchange.price ?? this.config.reference,
+		return { regulation:this.regulation, sidecar:this.sidecar.at(this.tick), elapsedTicks:this.tick-this.lastTradeTick, volume:this.volume, revision: this.revision, price: this.exchange.price ?? this.config.reference,
 			position: this.exchange.account('player') };
 	}
 
 	snapshot(period:Period='일') {
 		const auction=this.sessionMode && !this.open;
-		return { sidecar:this.sidecar.at(this.tick), tick: this.tick, ...(auction && this.lastBook ? this.lastBook : this.exchange.quote()), player: this.exchange.account('player'),
+		return { regulation:this.regulation, sidecar:this.sidecar.at(this.tick), tick: this.tick, ...(auction && this.lastBook ? this.lastBook : this.exchange.quote(this.vi)), player: this.exchange.account('player'),
 			sessionOpen:this.sessionOpen, closePrice:this.closePrice, candles:this.history.read(period) };
 	}
 
@@ -425,6 +449,7 @@ export class Simulation {
 		this.tick++;
 		// The final regular trade belongs to the previous daily candle.
 		if (!this.coin && this.phase==='장중' && time?.phase==='시간외') {
+			if(this.vi)this.settleAuction(true);
 			this.convertClosingOrders();
 			this.sidecar.reset();
 		}
@@ -436,6 +461,9 @@ export class Simulation {
 			if (this.phase==='장전' && this.participation()<.16) this.auctionOrder(signal);
 			if (this.phase==='시간외') return this.closingTrade();
 			if (this.phase==='장중') {
+				if(this.vi && !this.regulation.mode)this.settleAuction(true);
+				if(this.vi && this.participation()<.16)this.auctionOrder(signal,this.exchange.price??this.closePrice);
+				if(this.regulation.mode)return;
 				const depth=this.config.depth;
 				const base=depth<=12 ? .009 : depth<=20 ? .045 : depth<35 ? .12 : .32;
 				const peak=time.phase==='장중' ? 1+2*Math.exp(-time.progress*15)+1.5*time.progress**10 : 1.65;
@@ -452,7 +480,10 @@ export class Simulation {
 		const request = () => String(++this.serial);
 		const distance = spread * (this.coin ? 1 : tickSize(price));
 		if(time){
-			this.liquidity.maintain(this.exchange,this.tick,price,signal.attention??0,trades=>this.record(trades));
+			this.liquidity.maintain(this.exchange,this.tick,price,signal.attention??0,trades=>{
+				this.record(trades);
+				return !this.regulation.mode;
+			});
 		}else{
 			const maker = this.exchange.account('maker');
 			for (const order of maker.orders)
@@ -486,7 +517,7 @@ export class Simulation {
 			if (this.journal.get(id)?.waiting === '개장') this.ready.push(id);
 		}
 		this.drain();
-		if (opening || passiveOnly) return;
+		if (opening || passiveOnly || this.regulation.mode) return;
 		const book=time?this.indicators():null;
 		const pressure = signal.pressure ?? 0;
 		const attention = signal.attention ?? 0;
@@ -547,7 +578,7 @@ export class Simulation {
 		}
 		const side = this.random() < 0.5 + Math.max(-0.45, Math.min(0.45, bias)) ? 'buy' : 'sell';
 		if(book){
-			if(this.sidecar.at(this.tick)?.side!==side){
+			if(!this.regulation.mode && this.sidecar.at(this.tick)?.side!==side){
 				const result=this.liquidity.decide(this.exchange,this.tick,owner,side,price,bias,attention);
 				if(result)this.agentFills(owner,result);
 			}

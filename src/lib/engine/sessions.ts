@@ -70,7 +70,7 @@ export function createSessionGame(seed=defaults.seed, settings=durations, limit=
 		advanceTo(startDay());
 		instruments.forEach((item,i)=>{
 			item.opening=item.sim.summary().price;
-			item.sim.beginPre(state.companies[i]);
+			item.sim.beginPre(state.companies[i],seconds.장중*hz);
 		});
 	}
 	prepare();

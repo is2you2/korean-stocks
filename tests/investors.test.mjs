@@ -60,6 +60,7 @@ test('leveraged fund losses survive forced liquidation, insolvent accounts never
 	const x=new Exchange({retail:{cash:100000000,shares:100000},maker:{cash:100000000,shares:100000}});
 	let price=10000;
 	const sim={
+		regulation:{creditBlocked:false},
 		registerFund:(id,w,c)=>x.register(id,w,c),
 		fundBalance:id=>x.balance(id),
 		summary:()=>({price}),

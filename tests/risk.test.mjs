@@ -127,3 +127,25 @@ test('forced sales consume limited bids and repay the remainder after liquidity 
 	assert.ok(sim.orderHistory().filter(o=>o.source==='반대매매').length>=2);
 	assert.ok(sim.summary().position.shares>0);
 });
+
+test('forced liquidation freezes only margin through the next session',()=>{
+	const wallet={cash:2000000,reservedCash:0};
+	const items=createMarket(200,42,wallet);
+	const risk=new MarginAccount(wallet,items,true);
+	const sim=items[0].sim;
+	for(let i=0;i<5;i++){
+		risk.buy(0,80,String(i),1,true);
+		sim.step();
+	}
+	risk.check(3,true);
+	for(let i=0;i<5 && risk.snapshot().debt;i++){
+		sim.step();
+		risk.check(3,true);
+	}
+	assert.equal(risk.snapshot().debt,0);
+	assert.equal(risk.snapshot().frozenThrough,4);
+	assert.match(risk.buy(0,1,'blocked',4,true).reason,/미수동결/);
+	assert.equal(sim.order(sell(1,'cash-sale')).status,'filled');
+	risk.check(5,true);
+	assert.equal(risk.snapshot().frozenThrough,0);
+});

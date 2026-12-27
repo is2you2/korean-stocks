@@ -3,7 +3,7 @@ import { nextPrice, tickSize } from './tick.ts';
 import type { Exchange, Side, Trade } from './exchange.ts';
 
 type Market = {depth:number; levels:number; spread:number; agentShares:number; reference:number; seed:number};
-type Submit = (trades:readonly Trade[])=>void;
+type Submit = (trades:readonly Trade[])=>boolean;
 const total=(levels:{quantity:number}[])=>levels.slice(0,5).reduce((sum,l)=>sum+l.quantity,0);
 
 export class Liquidity {
@@ -116,7 +116,7 @@ export class Liquidity {
 					this.remember(receipt.orderId!,tick+10+Math.floor(rng()*100));
 					have.add(p);
 				}
-				if(receipt.trades.length)submit(receipt.trades);
+				if(receipt.trades.length && !submit(receipt.trades))return;
 			}
 		}
 	}

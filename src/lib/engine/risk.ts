@@ -16,6 +16,7 @@ export class MarginAccount {
 	private lastCharge = 0;
 	private liquidating = false;
 	private bankrupt = false;
+	private frozenThrough=0;
 	private lender = rules.lenderCash;
 	private serial = 0;
 	private receipts = new Map<string,Receipt>();
@@ -41,7 +42,7 @@ export class MarginAccount {
 
 	snapshot() {
 		const assets = this.assets();
-		return {principal:this.principal,interest:this.interest,debt:this.debt,due:this.due,
+		return {frozenThrough:this.frozenThrough,principal:this.principal,interest:this.interest,debt:this.debt,due:this.due,
 			lender:this.lender,liquidating:this.liquidating,bankrupt:this.bankrupt,note:this.note,
 			ratio:this.debt ? assets*100/this.debt : null, equity:assets-this.debt};
 	}
@@ -56,6 +57,7 @@ export class MarginAccount {
 		};
 		const item=this.instruments[index];
 		if (!item || item.coin || !open || this.liquidating) return reject('미수 매수는 주식 거래 시간에만 가능합니다.');
+		if(this.frozenThrough && day<=this.frozenThrough)return reject('미수동결 · '+this.frozenThrough+'번째 장까지 미수 제한');
 		if (!Number.isSafeInteger(quantity) || quantity<1) return reject('수량을 확인하세요.');
 		const free=this.wallet.cash-this.wallet.reservedCash;
 		const credit=Math.min(free, this.lender, Math.floor(this.assets()-2*this.debt));
@@ -97,6 +99,7 @@ export class MarginAccount {
 	}
 
 	check(day:number, stockOpen:boolean, opening=false) {
+		if(day>this.frozenThrough)this.frozenThrough=0;
 		if (!this.debt || this.bankrupt) return;
 		while (this.lastCharge<day) {
 			this.lastCharge++;
@@ -112,9 +115,10 @@ export class MarginAccount {
 			}
 		}
 		this.repay();
+		if(this.sessions && this.debt && !this.frozenThrough)this.frozenThrough=day+1;
 		for (const {sim,coin} of this.instruments) {
 			if (!this.debt) break;
-			if (!stockOpen && !coin) continue;
+			if ((!stockOpen && !coin) || sim.regulation.mode) continue;
 			const {player,bids}=sim.snapshot();
 			if (!player.shares || !bids.length) continue;
 			// Sell only the depth needed, leaving unfilled debt for the next tick.

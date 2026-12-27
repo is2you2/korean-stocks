@@ -13,7 +13,7 @@ export type Command = { requestId: string } & (
 type Balance = { cash: number; shares: number };
 export type Wallet = { cash: number; reservedCash: number };
 type Account = { wallet: Wallet; averagePrice: number; shares: number; reservedShares: number };
-type Order = { auction?: boolean; cap?: number; maxSpend?: number; id: number; owner: string; side: Side; price: number; remaining: number };
+type Order = { wasResting?:boolean; auction?: boolean; cap?: number; maxSpend?: number; id: number; owner: string; side: Side; price: number; remaining: number };
 export type Trade = { price: number; quantity: number; buyOrderId: number; sellOrderId: number };
 export type Receipt = Readonly<{
 	status: 'filled' | 'open' | 'cancelled' | 'rejected';
@@ -178,6 +178,18 @@ export class Exchange {
 		return {price:volume?price:null,volume};
 	}
 
+	beginVolatilityAuction() {
+		// Move live limits without releasing reservations or changing priority.
+		for (const side of ['buy','sell'] as const) {
+			for (const order of this.book[side]) {
+				order.auction=true;
+				order.wasResting=true;
+				this.parked.set(order.id,order);
+			}
+			this.book[side]=new Queue(side);
+		}
+	}
+
 	clearAuction(reference:number) {
 		const {price}=this.indicative(reference);
 		const orders=[...this.parked.values()].filter(o=>o.auction);
@@ -209,7 +221,7 @@ export class Exchange {
 		}
 		const cancelled:number[]=[];
 		for (const o of orders) {
-			if (!o.remaining || o.owner!=='player') continue;
+			if (!o.remaining || (!o.wasResting && o.owner!=='player')) continue;
 			if (!o.price) cancelled.push(o.id);
 			else {
 				this.reserve(o,o.remaining);
@@ -319,7 +331,7 @@ export class Exchange {
 			}
 			if (auction) for (const o of this.parked.values()) {
 				if (o.auction && o.owner===owner && o.side!==side &&
-					(!limit || !o.price || (buying ? limit>=o.price : limit<=o.price))) return reject('반대편 개장 예약과 자기 체결 위험');
+					(!limit || !o.price || (buying ? limit>=o.price : limit<=o.price))) return reject('반대편 단일가 예약과 자기 체결 위험');
 			}
 			const order = {id,owner,side,auction,price:limit ?? 0,remaining:quantity,cap,maxSpend:budget};
 			this.parked.set(id,order);

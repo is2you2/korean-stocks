@@ -274,7 +274,9 @@
 		refresh();
 		const filled = result.trades.reduce((sum,t)=>sum+t.quantity,0);
 		const action = side === 'buy' ? '매수' : '매도';
-		if (closing && result.status === 'open') {
+		if (market.regulation.mode==='VI' && result.status==='open'){
+			message='VI 단일가 접수 · '+action+' '+won(quantity)+unit;
+		} else if (closing && result.status === 'open') {
 			message='다음 개장 예약 · '+action+' '+won(quantity)+unit;
 		} else if (result.status === 'open') {
 			const partial = filled ? won(filled) + unit + ' 부분 체결 · ' : '';
@@ -435,6 +437,12 @@
 				</button>
 	</div>
 	<div class="stats">
+		{#if market.regulation.mode}
+			<strong class="halt">{market.regulation.mode==='VI'?'VI · 단일가 체결까지':'거래정지 · 취소만 가능'} {market.regulation.pauseSeconds}초</strong>
+		{/if}
+		{#if market.regulation.level}
+			<strong class="halt">{market.regulation.level} · {market.regulation.level==='투자위험'?'장 마감까지':market.regulation.seconds+'초'}{market.regulation.creditBlocked?' 미수 제한':''}</strong>
+		{/if}
 		{#if market.sidecar}
 			<strong class="halt" role="status">{market.sidecar.side==='buy'?'매수':'매도'} 사이드카 · 신규 주문 제한 {market.sidecar.remaining}초</strong>
 		{/if}
@@ -515,7 +523,7 @@
 			{@const quote = quotes[item.i]}
 			{@const change = (quote.price/item.opening - 1)*100}
 			<button class="listing" class:active={item.i===index} onclick={()=>choose(item.i)}>
-				<strong>{#if quotes[item.i].sidecar}<small class="halt">{quotes[item.i].sidecar?.side==='buy'?'매수':'매도'} 사이드카 </small>{/if}{favorites.includes(item.id)?'★ ':''}{item.name}</strong>
+				<strong>{#if quotes[item.i].regulation.mode || quotes[item.i].regulation.level}<small class="halt">{quotes[item.i].regulation.mode ?? quotes[item.i].regulation.level} </small>{/if}{#if quotes[item.i].sidecar}<small class="halt">{quotes[item.i].sidecar?.side==='buy'?'매수':'매도'} 사이드카 </small>{/if}{favorites.includes(item.id)?'★ ':''}{item.name}</strong>
 				<strong>{won(quote.price)}원</strong>
 				<small>{item.sector} · {quote.position.shares}{item.coin?'개':'주'} · 미체결 {quote.position.orders.length}</small>
 				<span class:up={change>0} class:down={change<0}>{change>0?'+':''}{change.toFixed(2)}%</span>
@@ -610,6 +618,8 @@
 		<section class="ticket" class:hiddenMobile={tab!=='주문' && tab!=='종목'}>
 			<div class="orderPanel" class:hiddenMobile={tab!=='주문'}>
 			{#if finished}<p>거래가 종료되었습니다.</p>{:else}
+			{#if risk.frozenThrough && !risk.bankrupt}<p class="halt">미수동결 · {risk.frozenThrough}번째 장까지 미수 불가</p>{/if}
+			{#if market.regulation.mode==='VI'}<p class="halt">VI 단일가 접수 중 · 미수 불가 · 시장가 매수는 현재가 기준 예약</p>{/if}
 			{#if risk.liquidating}<p>신규 주문 제한 · {risk.note}</p>{/if}
 			<div class="mobile sides">
 				<button class:buy={side==='buy'} aria-pressed={side==='buy'} onclick={()=>{side='buy';reviewingSale=false}}>매수</button>
@@ -674,14 +684,14 @@
 			{/if}
 			<div class="mobile">
 				<button class:buy={side==='buy'} class:sell={side==='sell'}
-					disabled={finished || paused || risk.liquidating || market.sidecar?.side===side || invalid || !Number.isSafeInteger(quantity) || quantity<1 || (side==='sell' && quantity>sellable)}
+					disabled={finished || paused || risk.liquidating || market.regulation.mode==='거래정지' || market.sidecar?.side===side || invalid || !Number.isSafeInteger(quantity) || quantity<1 || (side==='sell' && quantity>sellable)}
 					onclick={()=>submit(side)}>{side==='buy'?'매수':'매도'} 주문</button>
 			</div>
 			<div class="pair desktop">
 				{#if !reviewingSale}
-					<button class="buy" disabled={finished || paused || risk.liquidating || market.sidecar?.side==='buy' || invalid} onclick={()=>submit('buy')}>매수</button>
+					<button class="buy" disabled={finished || paused || risk.liquidating || market.regulation.mode==='거래정지' || market.sidecar?.side==='buy' || invalid} onclick={()=>submit('buy')}>매수</button>
 				{/if}
-				<button class="sell" disabled={finished || paused || risk.liquidating || market.sidecar?.side==='sell' || invalid || quantity>sellable} onclick={()=>submit('sell')}>{reviewingSale?'매도 주문':'매도'}</button>
+				<button class="sell" disabled={finished || paused || risk.liquidating || market.regulation.mode==='거래정지' || market.sidecar?.side==='sell' || invalid || quantity>sellable} onclick={()=>submit('sell')}>{reviewingSale?'매도 주문':'매도'}</button>
 			</div>
 			<details class="advanced">
 				<summary>미수 거래 · 채무 {won(risk.debt)}원</summary>
@@ -690,7 +700,7 @@
 				<p>원금 {won(risk.principal)}원 · 이자 {won(risk.interest)}원</p>
 				{#if risk.ratio!==null}<p>담보 비율 {risk.ratio.toFixed(1)}% · 순자산 {won(risk.equity)}원</p>{/if}
 				{#if !listing.coin}
-					<button class="buy" disabled={finished || paused || !economy.open || market.sidecar?.side==='buy' || risk.liquidating || !available}
+					<button class="buy" disabled={finished || paused || !economy.open || !!risk.frozenThrough || !!market.regulation.mode || market.regulation.creditBlocked || market.sidecar?.side==='buy' || risk.liquidating || !available}
 						onclick={()=>submit('buy','margin')}>시장가 미수 매수 · {quantity ?? 0}주</button>
 				{/if}
 			</details>
@@ -724,7 +734,7 @@
 					<div class="watchlist">
 						{#each watchRows as item (item.id)}
 							<button class="listing" class:active={index===item.i} onclick={()=>chartFor(item.id)}>
-								<strong>{#if quotes[item.i].sidecar}<small class="halt">{quotes[item.i].sidecar?.side==='buy'?'매수':'매도'} 사이드카 </small>{/if}{favorites.includes(item.id)?'★ ':''}{item.name}</strong>
+								<strong>{#if quotes[item.i].regulation.mode || quotes[item.i].regulation.level}<small class="halt">{quotes[item.i].regulation.mode ?? quotes[item.i].regulation.level} </small>{/if}{#if quotes[item.i].sidecar}<small class="halt">{quotes[item.i].sidecar?.side==='buy'?'매수':'매도'} 사이드카 </small>{/if}{favorites.includes(item.id)?'★ ':''}{item.name}</strong>
 								<strong>{won(item.price)}원</strong>
 								<small>{item.sector} · {won(item.volume)}{item.coin?'개':'주'} · {age(quotes[item.i].elapsedTicks)}</small>
 								<span class:up={item.change>0} class:down={item.change<0}>{item.change>0?'+':''}{item.change.toFixed(2)}%</span>

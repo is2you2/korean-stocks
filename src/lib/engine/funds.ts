@@ -22,6 +22,7 @@ class Fund {
 	private due=0;
 	private charged=0;
 	private forced=false;
+	private frozenThrough=0;
 	private retired='';
 	private fills:Fill[]=[];
 	private turnover=0;
@@ -79,6 +80,7 @@ class Fund {
 		if(this.debt && !this.forced && (season>=this.due ||
 			(this.wallet.cash+shares*price)*100<this.debt*rules.minimumRatio)){
 			this.forced=true;
+			this.frozenThrough=season+1;
 			this.liquidations++;
 		}
 		if(tick<this.next && !this.forced)return;
@@ -101,7 +103,7 @@ class Fund {
 		const amount=Math.min(sell?shares:plan.target-shares,Math.max(1,Math.floor(depth*urgency)));
 		// Credit is drawn only on actual purchases and repaid from sales.
 		const before=this.wallet.cash;
-		const credit=sell || this.appetite<.55 ? 0 : Math.max(0,Math.min(before,lender.cash,
+		const credit=sell || season<=this.frozenThrough || sim.regulation.creditBlocked || this.appetite<.55 ? 0 : Math.max(0,Math.min(before,lender.cash,
 			Math.floor(before+shares*price-2*this.debt)));
 		this.wallet.cash+=credit;
 		const trades=amount?sim.fundTrade(this.id,sell?'sell':'buy',amount,this.forced):[];
