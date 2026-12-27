@@ -1,6 +1,6 @@
 export const periods = ['틱','일','월','반기','연'] as const;
 export type Period = typeof periods[number];
-export type Candle = { start:number; open:number; high:number; low:number; close:number; volume:number };
+export type Candle = { start:number; day:number; open:number; high:number; low:number; close:number; volume:number };
 
 export const windows = [5,20,50] as const;
 const limit = 240;
@@ -18,7 +18,8 @@ export class History {
 		const rows=this.data.get(period)!;
 		const last=rows.at(-1);
 		if (!last || last.start!==start) {
-			rows.push({start,open:price,high:price,low:price,close:price,volume:quantity});
+			const day=period==='틱'?this.day:start*({일:1,월:30,반기:180,연:360}[period]);
+			rows.push({start,day,open:price,high:price,low:price,close:price,volume:quantity});
 			if (rows.length>capacity) rows.shift();
 		} else if (quantity) {
 			if (!last.volume) last.open=last.high=last.low=price;

@@ -1,9 +1,12 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
+	import { tickSize } from './engine/tick.ts';
 	import { windows } from './engine/history.ts';
 	import type { Simulation } from './engine/simulation.ts';
 
-	let { bars, average, period, sales, unit, replay, hidden = $bindable([]) }: {
+	let { coin, onPrice, bars, average, period, sales, unit, replay, hidden = $bindable([]) }: {
+		coin:boolean;
+		onPrice?: (price:number)=>void;
 		bars: ReturnType<Simulation['snapshot']>['candles'];
 		average: number;
 		period: string;
@@ -39,6 +42,33 @@
 	const low = $derived(Math.min(average || Infinity, ...sellPrices, ...values, ...visible.map(bar=>bar.low), high));
 	const y = (price:number) => high === low ? 88 : 10 + 156 * Math.max(0,Math.min(1,(high-price)/(high-low)));
 	const format = (value:number) => value.toLocaleString('ko-KR',{maximumFractionDigits:2});
+
+	// Store screen coordinates so the candle follows wheel scrolling and live updates.
+	let pointer=$state<{x:number;y:number}>();
+	const cursor=$derived.by(()=>{
+		if(!pointer || !width)return;
+		const index=Math.floor((offset+pointer.x-padding)/step);
+		const bar=bars[index];
+		if(!bar)return;
+		const raw=Math.max(1,high-(pointer.y-10)*(high-low)/156);
+		const increment=coin?1:tickSize(raw);
+		const price=Math.round(raw/increment)*increment;
+		const day=((bar.day%360)+360)%360;
+		const year=Math.floor(bar.day/360);
+		const label=(year<0?(-year)+'년 전':(year+1)+'년')+' '+(Math.floor(day/30)+1)+'월 '+(day%30+1)+'일';
+		return {bar,label,price,inVolume:pointer.y>=179,x:padding+(index+.5)*step,y:pointer.y,
+			left:offset+(pointer.x<width/2?Math.max(4,width-173):5)};
+	});
+	function inspect(event:MouseEvent){
+		if(!viewport)return;
+		const rect=viewport.getBoundingClientRect();
+		pointer={x:event.clientX-rect.left,y:event.clientY-rect.top};
+	}
+	function selectPrice(event:MouseEvent){
+		if(event.detail)inspect(event);
+		else pointer??={x:width-step/2,y:88};
+		if(cursor && !cursor.inVolume)onPrice?.(cursor.price);
+	}
 
 	const marked=$derived(replay ? bars.findIndex(b=>b.start===replay.day) : -1);
 	$effect(()=>{
@@ -140,15 +170,40 @@
 		{#if average}
 			<line class="average" x1="0" x2="100%" y1={y(average)} y2={y(average)} stroke-width="2" stroke-dasharray="6 4"/>
 		{/if}
+		{#if cursor}
+			<g stroke="var(--text)" stroke-dasharray="4 3" opacity=".8" pointer-events="none">
+				<line x1={cursor.x} x2={cursor.x} y1="0" y2="244"/>
+				<line x1="0" x2="100%" y1={cursor.y} y2={cursor.y}/>
+			</g>
+			<circle cx={cursor.x} cy={cursor.y} r="3" fill="var(--text)"/>
+		{/if}
 	</svg>
+	<button class="inspect" style:width={contentWidth+'px'} aria-label="봉 가격 및 거래량 확인, 가격 영역에서 지정가 선택"
+		onpointermove={inspect} onpointerleave={()=>pointer=undefined} onblur={()=>pointer=undefined}
+		onclick={selectPrice}></button>
+	{#if cursor}
+		<div class="readout" style:left={cursor.left+'px'} style:top={cursor.y<90?'68px':'5px'}>
+			<b>{cursor.label}{['월','반기','연'].includes(period)?' 시작':''}</b>
+			{#if cursor.inVolume}
+				<span class="target">거래량 <b>{format(cursor.bar.volume)}{unit}</b></span>
+			{:else}
+				<span>시가 <b>{format(cursor.bar.open)}원</b></span>
+				<span>고가 <b>{format(cursor.bar.high)}원</b></span>
+				<span>저가 <b>{format(cursor.bar.low)}원</b></span>
+				<span>종가 <b>{format(cursor.bar.close)}원</b></span>
+				<span class="target">위치 가격 <b>{format(cursor.price)}원</b></span>
+				<small>{onPrice?'클릭하여 지정가 설정':'가격 조회 전용'}</small>
+			{/if}
+		</div>
+	{/if}
 </div>
 {#if replay && marked<0}
 	<p>최근 240일봉의 범위를 벗어난 체결입니다.</p>
 {/if}
 <div class="legend">
-	<span>고가 {format(Math.max(0,...visible.map(b=>b.high)))} · 저가 {format(visible.length?Math.min(...visible.map(b=>b.low)):0)}</span>
-	<span>종가 {format(visible.at(-1)?.close ?? 0)}</span>
-	<span>거래량 {format(visible.at(-1)?.volume ?? 0)}</span>
+	<span>고가 {format(cursor?.bar.high ?? Math.max(0,...visible.map(b=>b.high)))} · 저가 {format(cursor?.bar.low ?? (visible.length?Math.min(...visible.map(b=>b.low)):0))}</span>
+	<span>종가 {format(cursor?.bar.close ?? visible.at(-1)?.close ?? 0)}</span>
+	<span>거래량 {format(cursor?.bar.volume ?? visible.at(-1)?.volume ?? 0)}</span>
 	{#if average}<strong>┄ 평균 매수가 {format(average)}원</strong>{/if}
 </div>
 {#if sales.length}
@@ -165,7 +220,12 @@
 	.tools .zoom{font-size:20px;line-height:1;width:38px;height:38px;padding:0}
 	button{border:0;background:var(--control);border-radius:8px;padding:9px 12px;cursor:pointer;color:var(--text)}
 	button:disabled{opacity:.5;cursor:default}
-	.scroll{overflow-x:auto;overscroll-behavior-x:contain;margin:10px 0}
+	.inspect{position:absolute;left:0;top:0;height:244px;background:transparent;border:0;border-radius:0;padding:0;cursor:crosshair}
+	.readout{position:absolute;pointer-events:none;box-sizing:border-box;width:168px;background:var(--panel);border:1px solid var(--muted);border-radius:8px;padding:8px 10px;color:var(--text);font-size:13px;line-height:1.45;box-shadow:0 3px 12px #0002;font-variant-numeric:tabular-nums}
+	.readout span{display:flex;justify-content:space-between}
+	.readout small{color:var(--muted)}
+	.target{color:var(--accent)}
+	.scroll{position:relative;overflow-x:auto;overscroll-behavior-x:contain;margin:10px 0}
 	svg{display:block;background:repeating-linear-gradient(var(--grid) 0 1px,transparent 1px 25%)}
 	.averages,.scroll{--ma5:#087866;--ma20:#ad5600;--ma50:#7d3cca}
 	@media(prefers-color-scheme:dark){

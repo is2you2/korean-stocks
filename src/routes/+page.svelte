@@ -202,6 +202,13 @@
 		window.scrollTo(0, 0);
 	}
 
+	function selectLimit(value:number){
+		orderType='지정가';
+		price=value;
+		selectedQuote=value;
+		message='';
+	}
+
 	function prepareOrder(direction: Side) {
 		reviewingSale = false;
 		side = direction;
@@ -554,7 +561,8 @@
 				{#if replay && period==='일'}
 					<div class="pair"><small>{replay.fund} · {dateLabel(replay.day)} · {replay.side} {won(replay.quantity)}주 × {won(replay.price)}원</small><button class="close" onclick={()=>replay=undefined}>표시 해제</button></div>
 				{/if}
-				{#key period}<PriceChart replay={period==='일'?replay:undefined} {sales} {unit} bind:hidden={hiddenAverages} bars={market.candles} average={account.averagePrice} {period}/>{/key}
+				{#key period}<PriceChart coin={listing.coin} onPrice={finished || fixed ? undefined : selectLimit} replay={period==='일'?replay:undefined} {sales} {unit} bind:hidden={hiddenAverages} bars={market.candles} average={account.averagePrice} {period}/>{/key}
+				{#if selectedQuote && !fixed && !finished}<p class="mobile hint">선택한 지정가 {won(selectedQuote)}원</p>{/if}
 			{/key}
 			</div>
 			<div class="book" class:hiddenMobile={tab!=='호가'}>
@@ -562,7 +570,7 @@
 			{#each [market.asks.slice(0,5).reverse(),market.bids.slice(0,5)] as levels,i}
 				{#each levels as level}
 					<button class="row" class:ask={!i} class:chosen={selectedQuote===level.price}
-						onclick={()=>{orderType='지정가';price=level.price;selectedQuote=price;message=''}}>
+						onclick={()=>selectLimit(level.price)}>
 						{i?'매수':'매도'} <strong>{won(level.price)}원</strong> {level.quantity}{unit}
 					</button>
 				{/each}

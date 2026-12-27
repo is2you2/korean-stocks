@@ -252,3 +252,14 @@ test('opening market buys share only unreserved cash when the price rises',()=>{
 	assert.equal(x.account('player').cash,130);
 	assert.equal(x.account('player').reservedCash,30);
 });
+
+test('chart dates use trade days for ticks and calendar boundaries for grouped candles',()=>{
+	const history=new History();
+	for(const day of [418,421]){
+		history.advance(1,day,null);
+		history.trade(100,1);
+	}
+	assert.deepEqual(history.read('틱').map(bar=>bar.day),[418,421]);
+	assert.deepEqual(history.read('월').map(bar=>bar.day),[390,420]);
+	for(const period of ['반기','연'])assert.equal(history.read(period)[0].day,360);
+});
