@@ -17,7 +17,7 @@ const firstDay=420; // March 1, year 2. The preceding six months use simulated t
 const seasonDays=90;
 const seasons=['봄','여름','가을','겨울'];
 export function createSessionGame(seed=defaults.seed, settings=durations, limit=0) {
-	let finished=false, won=false;
+	let finished=false;
 	if (!Number.isSafeInteger(limit) || limit<0) throw Error('Invalid session limit');
 	const seconds={...settings};
 	if (phases.some(key=>!validDuration(seconds[key]))) throw Error('Invalid session duration');
@@ -25,6 +25,39 @@ export function createSessionGame(seed=defaults.seed, settings=durations, limit=
 	const wallet={cash:defaults.playerCash,reservedCash:0};
 	const instruments=createMarket(0,seed,wallet);
 	const margin=new MarginAccount(wallet,instruments,true);
+	const accounts=new Map([['player',{wallet,margin}]]);
+	let winner='';
+	const issued=new Set<string>();
+	function join(owner:string){
+		if(!owner.startsWith('guest-') || issued.has(owner) || finished || accounts.size>=16)return false;
+		const wallet={cash:defaults.playerCash,reservedCash:0};
+		issued.add(owner);
+		for(const {sim} of instruments)sim.addTrader(owner,wallet);
+		accounts.set(owner,{wallet,margin:new MarginAccount(wallet,instruments,true,owner)});
+		return true;
+	}
+	function leave(owner:string){
+		if(owner==='player'||!accounts.delete(owner))return;
+		for(const {sim} of instruments)sim.retireTrader(owner);
+	}
+	function ranking(){
+		return [...accounts].map(([owner,{wallet,margin}])=>{
+			const {equity,debt}=margin.snapshot();
+			if(!finished)return {owner,score:equity};
+			let score=wallet.cash-debt;
+			for(const {sim} of instruments){
+				let shares=sim.summary(owner).position.shares;
+				if(!shares)continue;
+				for(const {quantity,price} of sim.scoringBids()){
+					const sold=Math.min(quantity,shares);
+					score+=sold*price;
+					shares-=sold;
+					if(!shares)break;
+				}
+			}
+			return {owner,score};
+		}).sort((a,b)=>Number(b.owner===winner)-Number(a.owner===winner)||b.score-a.score);
+	}
 	let state=economy.snapshot();
 	let session=1, elapsed=0;
 	let phase:Phase='장전';
@@ -50,17 +83,18 @@ export function createSessionGame(seed=defaults.seed, settings=durations, limit=
 	function finish() {
 		finished=true;
 		for (const item of instruments) {
-			item.sim.cancelOrders('경기 종료 취소');
-			item.sim.setLocked(true);
+			item.sim.expireOrders('경기 종료 취소');
+			for(const owner of accounts.keys())item.sim.setLocked(true,owner);
 		}
 	}
-	function claim() {
+	function claim(owner='player') {
+		const {wallet,margin}=accounts.get(owner)!;
 		if(finished || wallet.cash<cashTarget || margin.snapshot().debt ||
 			instruments.some(({sim})=> {
-				const {position}=sim.summary();
+				const {position}=sim.summary(owner);
 				return position.shares || position.orders.length;
 			})) return false;
-		won=true;
+		winner=owner;
 		finish();
 		return true;
 	}
@@ -80,7 +114,7 @@ export function createSessionGame(seed=defaults.seed, settings=durations, limit=
 		if (++elapsed>=seconds[phase]*hz) {
 			if (phase==='장후' && limit===session) {
 				advanceTo(startDay()+seasonDays-1);
-				if(!claim()) finish();
+				if(![...accounts.keys()].some(owner=>claim(owner)))finish();
 				return;
 			}
 			elapsed=0;
@@ -90,7 +124,7 @@ export function createSessionGame(seed=defaults.seed, settings=durations, limit=
 				prepare();
 			}
 			if (phase==='시간외') {
-				for(const {coin,sim} of instruments) if(coin) sim.cancelOrders('장 마감 만료');
+				for(const {coin,sim} of instruments) if(coin) sim.expireOrders('장 마감 만료');
 			}
 		}
 		const progress=elapsed/(seconds[phase]*hz);
@@ -100,7 +134,7 @@ export function createSessionGame(seed=defaults.seed, settings=durations, limit=
 		// Settle due loans before admitting overnight orders. Stocks may be sold
 		// only after fresh opening quotes have been established.
 		const period=phase==='장전'?session-1:session;
-		margin.check(period,phase==='장중' && elapsed>0,phase==='장중' && !elapsed);
+		for(const {margin} of accounts.values())margin.check(period,phase==='장중' && elapsed>0,phase==='장중' && !elapsed);
 		const time={phase,progress,day:state.day};
 		instruments.forEach(({sim},i)=>sim.step(state.companies[i],time));
 		if(phase==='장중'){
@@ -110,15 +144,16 @@ export function createSessionGame(seed=defaults.seed, settings=durations, limit=
 				return {id,name,price,volume,halt:sidecar?.side};
 			}));
 		}
-		margin.check(period,phase==='장중');
+		for(const {margin} of accounts.values())margin.check(period,phase==='장중');
 	}
 	function snapshot() {
-		return { finished,won,season:seasons[(session-1)%4],session,phase,open:phase==='장중',remaining:Math.ceil(seconds[phase]-elapsed/hz),
+		return { finished,won:winner==='player',season:seasons[(session-1)%4],session,phase,open:phase==='장중',remaining:Math.ceil(seconds[phase]-elapsed/hz),
 			fraction:elapsed/(seconds[phase]*hz),day:state.day,
 			news:[...tape.articles,...state.news].sort((a,b)=>b.day-a.day).slice(0,60),
 			report:finished?funds.report():null,
 			companies:state.companies.map(({outlook,sentiment,pressure,attention,confusion,...financials})=>financials) };
 	}
-	return { instruments,claim,step,loanReserve:funds.reserve,snapshot,risk:()=>margin.snapshot(),repay:()=>finished?0:margin.repay(),
-		marginBuy:(index:number,quantity:number,requestId:string)=>margin.buy(index,quantity,requestId,session,phase==='장중') };
+	return { instruments,join,leave,ranking,claim,step,get winner(){return winner},loanReserve:funds.reserve,snapshot,risk:(owner='player')=>accounts.get(owner)!.margin.snapshot(),
+		repay:(owner='player')=>finished?0:accounts.get(owner)!.margin.repay(),
+		marginBuy:(index:number,quantity:number,requestId:string,owner='player')=>accounts.get(owner)!.margin.buy(index,quantity,requestId,session,phase==='장중') };
 }

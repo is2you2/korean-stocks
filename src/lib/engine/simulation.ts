@@ -38,28 +38,56 @@ type PlayerOrder = Instructions & {
 
 export class Simulation {
 	private journal = new Map<number, PlayerOrder>();
-	private revision = 0;
+	private revisions=new Map<string,number>();
+	private changed(id:number){
+		const owner=this.owners.get(id)!;
+		this.revisions.set(owner,(this.revisions.get(owner)??0)+1);
+	}
 	private open = true;
-	private locked = false;
+	private locked = new Set<string>();
+	private owners=new Map<number,string>();
+	private traders=new Set(['player']);
+	addTrader(owner:string,wallet:Wallet){
+		this.exchange.addTrader(owner,wallet);
+		this.traders.add(owner);
+	}
+	retireTrader(owner:string){
+		this.cancelOrders('연결 종료',owner);
+		this.setLocked(true,owner);
+		this.traders.delete(owner);
+		this.exchange.retireTrader(owner);
+		this.revisions.delete(owner);
+		for(const [id,trader] of this.owners){
+			if(trader!==owner)continue;
+			this.owners.delete(id);
+			this.journal.delete(id);
+		}
+		for(const key of this.responses.keys())if(key.startsWith(owner+':'))this.responses.delete(key);
+	}
+
 	private waiting = new Map<number,Exclude<Command,{type:'cancel'}>>();
 	private ready: number[] = [];
 	private draining = false;
 	private responses = new Map<string,Receipt>();
 
-	setLocked(value:boolean) { this.locked = value; }
+	setLocked(value:boolean,owner='player') { if(value)this.locked.add(owner); else this.locked.delete(owner); }
 
 	setOpen(open:boolean) {
 		if (open === this.open) return;
 		this.open = open;
-		if (!open) this.cancelOrders('장 마감 만료');
+		if (!open) this.expireOrders('장 마감 만료');
 	}
 
-	cancelOrders(reason='위험 관리 취소') {
-		for (const {id} of this.exchange.account('player').orders) {
+	cancelOrders(reason='위험 관리 취소',owner='player') {
+		for (const {id} of this.exchange.account(owner).orders) {
 			const order = this.journal.get(id)!;
-			this.order({type:'cancel',requestId:'cancel-'+(++this.serial),orderId:id});
+			this.order({type:'cancel',requestId:'cancel-'+(++this.serial),orderId:id},{},owner);
 			order.note = reason;
 		}
+	}
+
+	expireOrders(reason:string){
+		for(const owner of this.traders)this.cancelOrders(reason,owner);
 	}
 
 	private checkTriggers(price:number) {
@@ -89,14 +117,14 @@ export class Simulation {
 			const result = this.exchange.activate(id,command);
 			o.status = result.status === 'rejected' ? 'cancelled' : result.status;
 			if (result.reason) o.note = result.reason;
-			this.revision++;
+			this.changed(id);
 			this.record(result.trades);
 		}
 		this.draining = false;
 	}
 
-	orderHistory() {
-		return Array.from(this.journal.values(), order => ({ ...order }));
+	orderHistory(owner='player') {
+		return Array.from(this.journal.values()).filter(order=>this.owners.get(order.id)===owner).map(order=>({...order}));
 	}
 
 	private liquidity:Liquidity;
@@ -164,16 +192,21 @@ export class Simulation {
 	private sidecar=new Sidecar();
 
 	private convertClosingOrders() {
-		const orders=this.exchange.account('player').orders.sort((a,b)=>a.id-b.id);
+		const orders=[...this.traders].flatMap(owner=>this.exchange.account(owner).orders).sort((a,b)=>a.id-b.id);
 		for(const {id} of orders){
 			const order=this.journal.get(id)!;
 			if(!order.atClose || order.status!=='open') continue;
-			const result=this.exchange.convertAtClose(id);
+			const result=this.exchange.convertAtClose(id,this.owners.get(id));
 			order.note='마감 시장가 전환'+(result.status==='filled'?'':' · 잔량 취소');
 			order.status=result.status==='filled'?'filled':'cancelled';
-			this.revision++;
+			this.changed(id);
 			this.record(result.trades);
 		}
+	}
+
+	private closingBids:{quantity:number;price:number}[]=[];
+	scoringBids(){
+		return this.coin || this.phase==='장중' ? this.exchange.quote(this.vi,true).bids : this.closingBids;
 	}
 
 	private lastBook?:ReturnType<Exchange['quote']>;
@@ -195,7 +228,7 @@ export class Simulation {
 				order.status='cancelled';
 				order.note='단일가 미체결 잔량 취소';
 			}
-			this.revision++;
+			this.changed(id);
 		}
 		this.record(result.trades,true);
 	}
@@ -225,13 +258,14 @@ export class Simulation {
 			this.settleAuction(false);
 		} else if (this.phase==='시간외') {
 			this.volumePerTick=this.volume/this.regularTicks;
+			this.closingBids=this.exchange.quote(false,true).bids;
 			this.lastBook=this.exchange.quote();
-			this.cancelOrders('장 마감 만료');
+			this.expireOrders('장 마감 만료');
 			this.closePrice=this.exchange.price ?? this.config.reference;
 			this.exchange.closeRegular();
 		} else if (this.phase==='장후') {
 			this.open=false;
-			this.cancelOrders('시간외 마감 만료');
+			this.expireOrders('시간외 마감 만료');
 			this.exchange.closeRegular();
 		}
 	}
@@ -325,12 +359,13 @@ export class Simulation {
 			this.volume+=quantity;
 			if (this.sessionOpen===null) this.sessionOpen=price;
 			// A resting player order can fill during any agent's turn.
-			const order = this.journal.get(buyOrderId) ?? this.journal.get(sellOrderId);
-			if (order) {
+			for(const id of [buyOrderId,sellOrderId]){
+				const order=this.journal.get(id);
+				if(!order)continue;
 				order.filled += quantity;
 				order.value += price * quantity;
 				if (order.filled === order.quantity) order.status = 'filled';
-				this.revision++;
+				this.changed(id);
 			}
 			if (this.phase==='장중') this.checkTriggers(price);
 			this.lastTradeTick=this.tick;
@@ -346,12 +381,13 @@ export class Simulation {
 		this.drain();
 	}
 
-	order(command: Command, options: Instructions = {}): Receipt {
-		const prior = this.responses.get(command.requestId);
+	order(command: Command, options: Instructions = {},owner='player'): Receipt {
+		const key=owner+':'+command.requestId;
+		const prior = this.responses.get(key);
 		if (prior) return prior;
 		const reject = (reason:string):Receipt => {
 			const receipt:Receipt = {status:'rejected',reason,trades:[]};
-			this.responses.set(command.requestId,receipt);
+			this.responses.set(key,receipt);
 			return receipt;
 		};
 		const conditional = options.take !== undefined || options.stop !== undefined;
@@ -364,7 +400,7 @@ export class Simulation {
 				return reject('조건부지정가는 주식 정규장과 개장 예약에만 가능합니다.');
 			if (options.source!=='반대매매' && this.sidecar.at(this.tick)?.side===command.side)
 				return reject('사이드카 발동 중 · 해당 방향의 신규 주문이 제한됩니다.');
-			if (this.locked && !(options.source === '반대매매' && command.side === 'sell' && command.type==='market' && !conditional)) return reject('반대매매 중 주문 제한');
+			if (this.locked.has(owner) && !(options.source === '반대매매' && command.side === 'sell' && command.type==='market' && !conditional)) return reject('반대매매 중 주문 제한');
 			if (conditional) {
 				if (command.side !== 'sell') return reject('조건부 매도만 가능합니다.');
 				for (const n of [options.take,options.stop]) {
@@ -381,8 +417,8 @@ export class Simulation {
 		}
 		const park = !this.open || this.vi || conditional;
 		const auction=this.sessionMode && park && !conditional;
-		const receipt = this.exchange.dispatch('player', command, park, auction, this.vi ? this.exchange.price??this.closePrice : this.closePrice);
-		this.responses.set(command.requestId,receipt);
+		const receipt = this.exchange.dispatch(owner, command, park, auction, this.vi ? this.exchange.price??this.closePrice : this.closePrice);
+		this.responses.set(key,receipt);
 		if (receipt.trades.length) this.activity=Math.min(.15,this.activity+.05);
 		if (receipt.status !== 'rejected' && receipt.orderId !== undefined) {
 			const id = receipt.orderId;
@@ -392,6 +428,7 @@ export class Simulation {
 				if (original) original.status = 'cancelled';
 			} else {
 				if (park) this.waiting.set(id,{...command});
+				this.owners.set(id,owner);
 				this.journal.set(id, {
 					...options, waiting:conditional?'조건':this.vi?'VI':park?'개장':undefined,
 					id, tick: this.tick, side: command.side, quantity: command.quantity,
@@ -399,7 +436,7 @@ export class Simulation {
 					filled: 0, value: 0, status: receipt.status
 				});
 			}
-			this.revision++;
+			this.changed(id);
 		}
 		this.record(receipt.trades);
 		if (conditional && this.open && receipt.orderId) {
@@ -411,14 +448,14 @@ export class Simulation {
 	}
 
 
-	summary() {
-		return { regulation:this.regulation, sidecar:this.sidecar.at(this.tick), elapsedTicks:this.tick-this.lastTradeTick, volume:this.volume, revision: this.revision, price: this.exchange.price ?? this.config.reference,
-			position: this.exchange.account('player') };
+	summary(owner='player') {
+		return { regulation:this.regulation, sidecar:this.sidecar.at(this.tick), elapsedTicks:this.tick-this.lastTradeTick, volume:this.volume, revision:this.revisions.get(owner)??0, price: this.exchange.price ?? this.config.reference,
+			position: this.exchange.account(owner) };
 	}
 
-	snapshot(period:Period='일') {
+	snapshot(period:Period='일',owner='player') {
 		const auction=this.sessionMode && !this.open;
-		return { regulation:this.regulation, sidecar:this.sidecar.at(this.tick), tick: this.tick, ...(auction && this.lastBook ? this.lastBook : this.exchange.quote(this.vi)), player: this.exchange.account('player'),
+		return { regulation:this.regulation, sidecar:this.sidecar.at(this.tick), tick: this.tick, ...(auction && this.lastBook ? this.lastBook : this.exchange.quote(this.vi)), player: this.exchange.account(owner),
 			sessionOpen:this.sessionOpen, closePrice:this.closePrice, candles:this.history.read(period) };
 	}
 

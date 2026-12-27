@@ -23,9 +23,11 @@ export class MarginAccount {
 	private wallet:Wallet;
 	private instruments:ReturnType<typeof createMarket>;
 	private sessions:boolean;
+	private owner:string;
 	private note = '';
 
-	constructor(wallet:Wallet, instruments:ReturnType<typeof createMarket>, sessions=false) {
+	constructor(wallet:Wallet, instruments:ReturnType<typeof createMarket>, sessions=false,owner='player') {
+		this.owner=owner;
 		this.sessions=sessions;
 		this.wallet = wallet;
 		this.instruments = instruments;
@@ -35,7 +37,7 @@ export class MarginAccount {
 
 	private assets() {
 		return this.instruments.reduce((sum,{sim})=>{
-			const {position,price}=sim.summary();
+			const {position,price}=sim.summary(this.owner);
 			return sum + position.shares*price;
 		},this.wallet.cash);
 	}
@@ -66,7 +68,7 @@ export class MarginAccount {
 		this.wallet.cash+=credit;
 		this.lender-=credit;
 		const receipt=item.sim.order({requestId:'margin-'+(++this.serial),side:'buy',type:'market',
-			quantity,maxSpend:2*credit},{source:'미수'});
+			quantity,maxSpend:2*credit},{source:'미수'},this.owner);
 		const amount=Math.floor(receipt.trades.reduce((sum,t)=>sum+t.price*t.quantity,0)/2);
 		this.wallet.cash-=credit-amount;
 		this.lender+=credit-amount;
@@ -93,7 +95,7 @@ export class MarginAccount {
 		if (!this.debt) {
 			this.due=0;
 			this.liquidating=false;
-			for (const {sim} of this.instruments) sim.setLocked(false);
+			for (const {sim} of this.instruments) sim.setLocked(false,this.owner);
 		}
 		return paid;
 	}
@@ -110,8 +112,8 @@ export class MarginAccount {
 			if (!expired && this.assets()*100>=this.debt*rules.minimumRatio) return;
 			this.liquidating=true;
 			for (const {sim} of this.instruments) {
-				sim.setLocked(true);
-				sim.cancelOrders();
+				sim.setLocked(true,this.owner);
+				sim.cancelOrders(undefined,this.owner);
 			}
 		}
 		this.repay();
@@ -119,7 +121,7 @@ export class MarginAccount {
 		for (const {sim,coin} of this.instruments) {
 			if (!this.debt) break;
 			if ((!stockOpen && !coin) || sim.regulation.mode) continue;
-			const {player,bids}=sim.snapshot();
+			const {player,bids}=sim.snapshot(undefined,this.owner);
 			if (!player.shares || !bids.length) continue;
 			// Sell only the depth needed, leaving unfilled debt for the next tick.
 			let needed=this.debt, quantity=0;
@@ -129,10 +131,10 @@ export class MarginAccount {
 				needed-=take*level.price;
 				if (needed<=0 || quantity===player.shares) break;
 			}
-			sim.order({type:'market',side:'sell',quantity,requestId:'forced-'+(++this.serial)},{source:'반대매매'});
+			sim.order({type:'market',side:'sell',quantity,requestId:'forced-'+(++this.serial)},{source:'반대매매'},this.owner);
 			this.repay();
 		}
-		if (this.debt && !this.instruments.some(({sim})=>sim.summary().position.shares)) this.bankrupt=true;
+		if (this.debt && !this.instruments.some(({sim})=>sim.summary(this.owner).position.shares)) this.bankrupt=true;
 		this.note=this.bankrupt?'파산 · 잔여 채무 유지':this.debt?'반대매매 진행 중':'자동 상환 완료';
 	}
 }

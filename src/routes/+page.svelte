@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { Room, type Packet } from '#lib/multi/room.ts';
+	import { capture, diff, restore, validView, execute, type Action, type Frame, type Rank } from '#lib/multi/protocol.ts';
 	import { onMount, tick } from 'svelte';
 	import MarketPreview from '#lib/MarketPreview.svelte';
 	import PriceChart from '#lib/PriceChart.svelte';
@@ -7,7 +9,7 @@
 	import { cashTarget, createSessionGame, durations, phases, validDuration } from '#lib/engine/sessions.ts';
 	import { periods, type Period } from '#lib/engine/history.ts';
 	import { dateLabel } from '#lib/engine/economy.ts';
-	import type { Side } from '#lib/engine/exchange.ts';
+	import type { Command, Side } from '#lib/engine/exchange.ts';
 
 	let game = createSessionGame(42);
 	let sessionLimit = $state(0);
@@ -44,7 +46,7 @@
 	let notice = $state('');
 	let revision = $derived(quotes.reduce((total, quote) => total + quote.revision, 0));
 	function collectOrders() {
-		return listings.flatMap((item, i) => item.sim.orderHistory().map(order => ({
+		return listings.flatMap((item, i) => (frame?.history[i] ?? item.sim.orderHistory()).map(order => ({
 			...order, i, name: item.name, unit: item.coin ? '개' : '주'
 		}))).sort((a, b) => b.tick - a.tick || b.id - a.id);
 	}
@@ -68,6 +70,11 @@
 	let sortBy = $state('기본순');
 
 	function refresh() {
+		if(role==='guest'){
+			room.sendHost({type:'view',view:{index,period}});
+			if(awaiting)market={...market,player:quotes[index].position,lastPrice:quotes[index].price,closePrice:listings[index].opening,bids:[],asks:[],candles:[],sessionOpen:null,sidecar:quotes[index].sidecar,regulation:quotes[index].regulation};
+			return;
+		}
 		risk = game.risk();
 		market = sim.snapshot(period);
 		quotes = summarize();
@@ -239,7 +246,7 @@
 	const won = (n:number) => n.toLocaleString('ko-KR');
 
 	$effect(() => {
-		if (phase === 'menu' || finished) return;
+		if (phase === 'menu' || role==='guest' || finished || disconnected) return;
 		let last = performance.now(), elapsed = 0;
 		const timer = setInterval(() => {
 			const now = performance.now();
@@ -272,12 +279,13 @@
 	});
 
 	function submit(side: Side, mode: 'normal'|'margin' = 'normal') {
-		if (finished || paused || risk.liquidating) return;
+		if (finished || blocked || risk.liquidating) return;
 		const requestId = String(++serial);
-		const result = mode==='margin' ? game.marginBuy(index,quantity,requestId)
-			: sim.order(fixed ? {requestId,side,quantity,type:'limit',limitPrice:market.closePrice}
-				: limit ? {requestId,side,quantity,type:'limit',limitPrice:price}
-				: {requestId,side,quantity,type:'market',maxSpend:available}, {atClose});
+		const command:Command=fixed ? {requestId,side,quantity,type:'limit',limitPrice:market.closePrice}
+			: limit ? {requestId,side,quantity,type:'limit',limitPrice:price}
+			: {requestId,side,quantity,type:'market',maxSpend:available};
+		if(role==='guest')return request(mode==='margin'?{type:'margin',index,quantity}:{type:'order',index,command,atClose});
+		const result=mode==='margin'?game.marginBuy(index,quantity,requestId):sim.order(command,{atClose});
 		refresh();
 		const filled = result.trades.reduce((sum,t)=>sum+t.quantity,0);
 		const action = side === 'buy' ? '매수' : '매도';
@@ -297,6 +305,7 @@
 		}
 	}
 	function cancel(orderId: number, i = index) {
+		if(role==='guest')return request({type:'order',index:i,command:{type:'cancel',orderId,requestId:''}});
 		const item = listings[i];
 		const result = item.sim.order({requestId:String(++serial),type:'cancel',orderId});
 		notice = item.name + ' · ' + (result.reason ?? '미체결 잔량을 취소했습니다.');
@@ -307,15 +316,335 @@
 	let initialSeed=$state(42);
 	$effect(()=>{
 		const target=customSeed ?? initialSeed;
-		if(started || invalidSeed || target===seed)return;
+		if(role==='guest'||started || invalidSeed || target===seed)return;
 		const timer=setTimeout(()=>loadMarket(target,true),350);
 		return ()=>clearTimeout(timer);
+	});
+	let room:Room;
+	let role=$state<'solo'|'host'|'guest'>('solo');
+	let ready=$state(false);
+	let connecting=$state(false);
+	let invitation=$state('');
+	let inviteDialog=$state<HTMLDialogElement>();
+	let qrImage=$state<string|null>();
+	let copyNote=$state('');
+	let disconnected=$state(false);
+	let canInvite=$derived(role==='host' && !!invitation && !disconnected && !finished);
+	$effect(()=>{
+		qrImage=undefined;
+		if(!canInvite){
+			inviteDialog?.close();
+			return;
+		}
+		let active=true;
+		room.invitationQr(invitation).then(
+			url=>{if(active)qrImage=url},
+			()=>{if(active)qrImage=null}
+		);
+		return ()=>{active=false};
+	});
+	let networkNote=$state('');
+	let people=$state<string[]>([]);
+	let selfIndex=$state(0);
+	let ranks=$state.raw<Rank[]>([]);
+	let frame=$state.raw<Frame>();
+	let countdown=$state(0);
+	let resumeTimer:number|undefined;
+	let manual=$state(false);
+	let chatOpen=$state(false);
+	let hidden=false;
+	let nextOwner=0;
+	const owners=new Map<string,string>();
+	let lastRanking=0;
+	let finalSent=false;
+	let awaiting=$derived(role==='guest' && (frame?.view.index!==index || frame?.view.period!==period));
+	let blocked=$derived(paused || awaiting || disconnected || chatOpen);
+	function lobby(){
+		people=[room.name('player'),...[...owners.keys()].map(id=>room.name(id))];
+		let self=0;
+		for(const id of owners.keys()){
+			room.send(id,{type:'lobby',names:people,self:++self,settings:{lengths:{...lengths},limit:sessionLimit}});
+		}
+	}
+	function attach(id:string){
+		if(role!=='host')return;
+		const owner='guest-'+(++nextOwner);
+		if(started && !game.join(owner)){
+			room.send(id,{type:'reply',message:'이미 종료된 경기입니다.'});
+			return;
+		}
+		owners.set(id,owner);
+		lobby();
+		room.send(id,{type:'pause',paused,count:countdown});
+		if(started)sync(true);
+	}
+	function sync(force=false,target?:string){
+		if(role!=='host'||!started||disconnected)return;
+		const now=Date.now();
+		const done=game.snapshot().finished;
+		if(finalSent && !target && [...room.peers.values()].every(p=>p.last?.economy.finished))return;
+		if(done && !finalSent){
+			finalSent=true;
+			target=undefined;
+			economy=game.snapshot();
+			refresh();
+			force=true;
+		}
+		if(force||now-lastRanking>=1000){
+			lastRanking=now;
+			const names=new Map([['player',room.name('player')],...[...owners].map(([id,o])=>[o,room.name(id)] as const)]);
+			ranks=game.ranking().map(({owner,score})=>({name:names.get(owner)??'참가자',score,winner:owner===game.winner}));
+		}
+		for(const [id,owner] of owners){
+			if(target && id!==target)continue;
+			const peer=room.peers.get(id);
+			if(!peer || !peer.channel || peer.channel.bufferedAmount>128000)continue;
+			if(!force && peer.last && (done ? peer.last.economy.finished : paused))continue;
+			const next=capture(game,owner,peer.view,ranks,peer.last);
+			if(room.send(id,{type:'state',patch:diff(next,peer.last)}))peer.last=next;
+		}
+	}
+	function receive(id:string,p:Packet){
+		if(role==='guest'){
+			if(p.type==='lobby'){
+				people=p.names;
+				selfIndex=p.self;
+				lengths=p.settings.lengths;
+				sessionLimit=p.settings.limit;
+				networkNote='';
+			}
+			if(p.type==='pause'){
+				paused=p.paused;
+				countdown=p.count;
+				if(paused)closeDialogs();
+			}
+			if(p.type==='reply'){message=notice=p.message;if(!started)networkNote=p.message}
+			if(p.type!=='state')return;
+			const next=restore(p.patch,frame);
+			const first=!started;
+			if(first){
+				started=true;
+				phase='playing';
+				index=next.view.index;
+				period=next.view.period;
+				window.scrollTo(0,0);
+			}
+			if(first || economy.session!==next.economy.session)
+				listings=listings.map((item,i)=>({...item,opening:next.openings[i]}));
+			if(economy.phase!==next.economy.phase)selectedQuote=null;
+			frame=next;
+			risk=next.risk;
+			economy=next.economy;
+			quotes=next.quotes;
+			ranks=next.ranks;
+			if(!awaiting){
+				market=next.market;
+				if(first)price=quotes[index].price;
+				if(!market.player.shares)reviewingSale=false;
+			}
+			return;
+		}
+		if(role!=='host'||!started)return;
+		const peer=room.peers.get(id),owner=owners.get(id);
+		if(!peer||!owner)return;
+		if(p.type==='view' && validView(p.view,listings.length)){
+			peer.view={index:p.view.index,period:p.view.period};
+			peer.last=undefined;
+			sync(false,id);
+		}
+		if(p.type==='action' && p.request && Number.isSafeInteger(p.request.seq) && p.request.seq>peer.seq){
+			peer.seq=p.request.seq;
+			const result=paused||document.hidden?'시장이 일시정지 상태입니다.':execute(game,owner,p.request);
+			room.send(id,{type:'reply',message:result});
+			refresh();
+			sync(false,id);
+		}
+	}
+	function request(action:Action){
+		if(blocked||finished)return;
+		message='요청 처리 중…';
+		room.sendHost({type:'action',request:{...action,seq:++serial,phase:economy.phase,session:economy.session}});
+	}
+	function closeDialogs(){
+		for(const dialog of [manager,picker,portfolio,inviteDialog])if(dialog?.open)dialog.close();
+	}
+	function pauseRoom(){
+		if(role!=='host'||!started||finished||disconnected)return;
+		clearInterval(resumeTimer);
+		paused=true;
+		closeDialogs();
+		countdown=manual||hidden?0:3;
+		const notify=()=>room.broadcast({type:'pause',paused,count:countdown});
+		notify();
+		if(countdown)resumeTimer=window.setInterval(()=>{
+			if(--countdown===0){
+				clearInterval(resumeTimer);
+				paused=false;
+			}
+			notify();
+		},1000);
+	}
+	function visibility(){
+		const next=document.hidden || !document.hasFocus();
+		if(hidden===next)return;
+		hidden=next;
+		pauseRoom();
+	}
+	async function enter(guest=false){
+		if(connecting||started)return;
+		connecting=true;
+		networkNote='';
+		role=guest?'guest':'host';
+		try{
+			invitation=await room.enter(guest);
+			if(!guest)lobby();
+		}catch(error){
+			networkNote='연결 실패 · '+String(error);
+			role=guest?'guest':'solo';
+		}finally{connecting=false}
+	}
+	function launch(){
+		if(connecting||started||role!=='host')return;
+		startGame();
+		for(const owner of owners.values())game.join(owner);
+		hidden=document.hidden;
+		lobby();
+		sync(true);
+		if(hidden)pauseRoom();
+	}
+	function leaveRoom(){
+		if(!disconnected && !window.confirm(role==='host'?'모든 참가자의 경기를 종료할까요?':'방을 나가면 현재 계좌로 돌아올 수 없습니다. 나갈까요?'))return;
+		room.dispose();
+		location.replace(location.pathname);
+	}
+	async function copyInvite(){
+		copyNote='';
+		let feedback:string;
+		try{
+			await navigator.clipboard.writeText(invitation);
+			feedback='초대 링크를 복사했습니다.';
+		}catch{
+			feedback='자동 복사에 실패했습니다. 초대 링크를 길게 누르거나 우클릭해 복사하세요.';
+		}
+		if(!await room.showToast(feedback))copyNote=feedback;
+	}
+	onMount(()=>{
+		const guest=new URLSearchParams(location.search).get('participant')==='1';
+		room=new Room({
+			connected:attach,receive,profile:lobby,
+			overlay(open){
+				chatOpen=open;
+				if(open && document.activeElement instanceof HTMLElement)document.activeElement.blur();
+			},
+			left(id){
+				const owner=owners.get(id);
+				owners.delete(id);
+				if(owner && started && !finished)game.leave(owner);
+				lobby();
+				if(started && !finished)sync(true);
+			},
+			error(reason){networkNote=reason},
+			closed(reason){
+				if(!reason)return;
+				disconnected=true;
+				closeDialogs();
+				paused=true;
+				clearInterval(resumeTimer);
+				networkNote=reason;
+			}
+		});
+		if(guest)role='guest';
+		if(window.parent!==window){
+			room.connect(guest).then(()=>{
+				ready=true;
+				if(guest)void enter(true);
+			}).catch(error=>networkNote=String(error));
+		}else if(guest)networkNote='엠버 초대 링크로 접속해 주세요.';
+		const interval=window.setInterval(()=>sync(),400);
+		const dispose=()=>room.dispose();
+		document.addEventListener('visibilitychange',visibility);
+		window.addEventListener('blur',visibility);
+		window.addEventListener('focus',visibility);
+		window.addEventListener('pagehide',dispose);
+		return ()=>{
+			document.removeEventListener('visibilitychange',visibility);
+			window.removeEventListener('blur',visibility);
+			window.removeEventListener('focus',visibility);
+			window.removeEventListener('pagehide',dispose);
+			clearInterval(interval);
+			clearInterval(resumeTimer);
+			dispose();
+		};
 	});
 </script>
 
 <svelte:head><title>가상 거래소 · {listing.name}</title></svelte:head>
+{#snippet inviteContent()}
+	<div class="inviteContent">
+		{#if qrImage}
+			<button type="button" class="qrCopy" aria-label="QR 코드의 초대 링크 복사" title="QR 코드의 초대 링크 복사"
+				onclick={copyInvite}>
+				<img src={qrImage} alt="멀티플레이 초대 QR 코드" width="320" height="320" onerror={()=>qrImage=null}/>
+			</button>
+			<small>QR 코드를 누르면 초대 링크가 복사됩니다.</small>
+		{:else if qrImage===null}
+			<small>QR 코드를 표시할 수 없습니다. 아래 링크를 공유하세요.</small>
+		{:else}
+			<small>초대 QR 코드 생성 중…</small>
+		{/if}
+		<a href={invitation} target="_blank" rel="noreferrer">{invitation}</a>
+		<button onclick={copyInvite}>초대 링크 복사</button>
+		{#if copyNote}<small role="status">{copyNote}</small>{/if}
+	</div>
+{/snippet}
 <main>
-	{#if phase === 'menu'}
+	{#if role!=='solo'}
+		<section class="network" class:lobby={!started}>
+			{#if !started}<h1>가상 거래소 <small>대기실</small></h1>{/if}
+			<div class="roomHead">
+				<strong>멀티플레이 · {role==='host'?'호스트':'참가자'} · 현재 {people.length}명{people.length>=16?' · 정원 마감':''}</strong>
+				{#if canInvite && started}
+					<button aria-haspopup="dialog" onclick={()=>{copyNote='';inviteDialog?.showModal()}}>참가자 초대</button>
+				{/if}
+				{#if !connecting && !disconnected && people.length}<button onclick={()=>room.chat()}>채팅</button>{/if}
+				<button onclick={leaveRoom}>{disconnected?'메인 메뉴':role==='host'?'방 종료':'나가기'}</button>
+			</div>
+			{#if canInvite && started}
+				<dialog bind:this={inviteDialog} aria-label="참가자 초대">
+					<div class="pair"><strong>참가자 초대</strong><button onclick={()=>inviteDialog?.close()}>닫기</button></div>
+					{@render inviteContent()}
+				</dialog>
+			{/if}
+			{#if !started}
+				<p>{connecting?'연결 중…':role==='guest'?'호스트의 경기 시작을 기다리고 있습니다.':'QR 코드나 초대 링크를 공유한 뒤 경기를 시작하세요.'}</p>
+				{#if canInvite}{@render inviteContent()}{/if}
+				<div class="roster">
+					{#each people as name,i}
+						<span class:current={i===selfIndex}>{i===0?'★ ':''}{name}{i===selfIndex?' (나)':''}</span>
+					{/each}
+				</div>
+				<div class="capital">
+					<div><small>참가자별 시작 자금</small><strong>500만 원</strong></div>
+					<div><small>목표 순현금</small><strong>1억 원</strong></div>
+				</div>
+				<p class="explain">{sessionLimit?sessionLimit+'회':'무제한'} · 한 계절 {time(total)} · 종료 순위는 현금에서 채무를 빼고 마지막 정규장 봇 매수 호가로 매도 가능한 금액을 더합니다. 잔량은 0원, 코인은 종료 시점 호가를 적용합니다.</p>
+				<small>연결 종료 시 예약은 취소됩니다. 다시 참가하면 새 계좌로 시작합니다.</small>
+				{#if role==='host'}<button class="sell" disabled={connecting||disconnected} onclick={launch}>멀티플레이 · 경기 시작</button>{/if}
+			{:else}
+				<details open={finished}><summary>{finished?'최종 순위':'실시간 순자산 순위'} · {ranks.length}명</summary>
+					{#each ranks as rank,i}<p>{i+1}위 · {rank.name} {rank.winner?'목표 달성':''} · {won(rank.score)}원</p>{/each}
+				</details>
+			{/if}
+			{#if role==='guest' && ready && !connecting && !disconnected && !people.length && networkNote}
+				<button onclick={()=>enter(true)}>참가 다시 시도</button>
+			{/if}
+			{#if networkNote}<p role="status">{networkNote}</p>{/if}
+			{#if started && paused}<strong class="pauseBanner" role="status">{disconnected?'연결 종료':countdown?'시장 재개까지 '+countdown+'초':'호스트가 시장을 일시정지했습니다.'}</strong>{/if}
+		</section>
+	{/if}
+	{#if phase==='menu' && role!=='solo'}
+		<!-- Lobby above replaces the local seed preview. -->
+	{:else if phase === 'menu'}
 		<section class="menu">
 			<div class="overview">
 				<div class="menuTitle">
@@ -364,7 +693,11 @@
 			{#if started}
 				<button onclick={()=>{if (window.confirm('현재 경기와 거래 내역을 지우고 새 경기를 준비할까요?')) window.location.reload()}}>새 경기 준비</button>
 			{/if}
-			<button disabled>멀티플레이 · 준비 중</button>
+			{#if !started}
+				<button disabled={!ready||badTime||invalidSeed||connecting} onclick={()=>enter()}>멀티플레이 · 방 만들기</button>
+				{#if !ready}<small>멀티플레이는 엠버의 모듈 메뉴에서 가상 거래소를 열어 시작하세요.</small>{/if}
+				{#if networkNote}<p>{networkNote}</p>{/if}
+			{/if}
 			<p>{!started ? '장전 예약부터 시작합니다. 한 계절은 가상 3개월입니다.' : '메인 메뉴에서는 시장이 멈춥니다.'}</p>
 			</div>
 		</section>
@@ -373,8 +706,12 @@
 	<header><strong>가상 거래소</strong>
 		<button aria-haspopup="dialog" onclick={()=>portfolio?.showModal()}>보유 종목</button>
 		<button class="manage" aria-haspopup="dialog" onclick={manageOrders}>주문 관리 <strong>{pending.length}</strong></button>
-		{#if !finished}<button onclick={()=>paused=!paused}>{paused?'시장 재개':'시장 일시정지'}</button>{/if}
-		<button onclick={()=>phase='menu'}>메인 메뉴</button>
+		{#if role==='solo'}
+			{#if !finished}<button onclick={()=>paused=!paused}>{paused?'시장 재개':'시장 일시정지'}</button>{/if}
+			<button onclick={()=>phase='menu'}>메인 메뉴</button>
+		{:else if role==='host' && !finished}
+			<button disabled={disconnected||!!countdown} onclick={()=>{manual=!manual;pauseRoom()}}>{manual?'시장 재개':'시장 일시정지'}</button>
+		{/if}
 	</header>
 	{#if finished}
 		<section class="session">
@@ -414,7 +751,7 @@
 				{#if holdings.length || pending.length || risk.debt}
 					<small>보유 자산 매도, 예약 취소, 채무 상환 후 목표를 확정하세요.</small>
 				{:else}
-					<button onclick={()=>{game.claim();economy=game.snapshot();refresh()}}>목표 달성 확정</button>
+					<button disabled={blocked} onclick={()=>{if(role==='guest')return request({type:'claim'});game.claim();economy=game.snapshot();refresh();sync(true)}}>목표 달성 확정</button>
 				{/if}
 			{/if}
 		</div>
@@ -432,7 +769,7 @@
 	{#if risk.debt || risk.note}
 		<p class="risk" role="status">{risk.note} · 채무 {won(risk.debt)}원
 			{#if risk.debt} · 제{risk.due}회 개장 시 상환
-				<button disabled={finished || paused || !available} onclick={()=>{game.repay();refresh()}}>가용 현금으로 상환</button>
+				<button disabled={finished || blocked || !available} onclick={()=>{if(role==='guest')return request({type:'repay'});game.repay();refresh()}}>가용 현금으로 상환</button>
 			{/if}
 		</p>
 	{/if}
@@ -501,7 +838,7 @@
 				{#if order.status==='open'}
 					<div class="pair">
 						<small>잔량 {won(left)}{order.unit} · 현재가 {won(quotes[order.i].price)}원</small>
-						<button class="close" disabled={paused} onclick={()=>cancel(order.id,order.i)}>예약 취소</button>
+						<button class="close" disabled={blocked} onclick={()=>cancel(order.id,order.i)}>예약 취소</button>
 					</div>
 				{:else if left}
 					<small>취소 {won(left)}{order.unit}</small>
@@ -685,21 +1022,21 @@
 			<label for="quantity">수량 ({unit})</label>
 			<div class="pair amount">
 				<input id="quantity" type="number" min="1" bind:value={quantity}/>
-				<button disabled={finished || paused || !sellable} onclick={()=>{quantity=sellable;side='sell'}}>매도 전량 선택</button>
+				<button disabled={finished || blocked || !sellable} onclick={()=>{quantity=sellable;side='sell'}}>매도 전량 선택</button>
 			</div>
 			{#if closing && !limit && Number.isSafeInteger(quantity) && quantity>0 && Number.isSafeInteger(market.closePrice*quantity)}
 				<small class="explain">매수 시 예약금 {won(market.closePrice*quantity)}원</small>
 			{/if}
 			<div class="mobile">
 				<button class:buy={side==='buy'} class:sell={side==='sell'}
-					disabled={finished || paused || risk.liquidating || market.regulation.mode==='거래정지' || market.sidecar?.side===side || invalid || !Number.isSafeInteger(quantity) || quantity<1 || (side==='sell' && quantity>sellable)}
+					disabled={finished || blocked || risk.liquidating || market.regulation.mode==='거래정지' || market.sidecar?.side===side || invalid || !Number.isSafeInteger(quantity) || quantity<1 || (side==='sell' && quantity>sellable)}
 					onclick={()=>submit(side)}>{side==='buy'?'매수':'매도'} 주문</button>
 			</div>
 			<div class="pair desktop">
 				{#if !reviewingSale}
-					<button class="buy" disabled={finished || paused || risk.liquidating || market.regulation.mode==='거래정지' || market.sidecar?.side==='buy' || invalid} onclick={()=>submit('buy')}>매수</button>
+					<button class="buy" disabled={finished || blocked || risk.liquidating || market.regulation.mode==='거래정지' || market.sidecar?.side==='buy' || invalid} onclick={()=>submit('buy')}>매수</button>
 				{/if}
-				<button class="sell" disabled={finished || paused || risk.liquidating || market.regulation.mode==='거래정지' || market.sidecar?.side==='sell' || invalid || quantity>sellable} onclick={()=>submit('sell')}>{reviewingSale?'매도 주문':'매도'}</button>
+				<button class="sell" disabled={finished || blocked || risk.liquidating || market.regulation.mode==='거래정지' || market.sidecar?.side==='sell' || invalid || quantity>sellable} onclick={()=>submit('sell')}>{reviewingSale?'매도 주문':'매도'}</button>
 			</div>
 			<details class="advanced">
 				<summary>미수 거래 · 채무 {won(risk.debt)}원</summary>
@@ -708,7 +1045,7 @@
 				<p>원금 {won(risk.principal)}원 · 이자 {won(risk.interest)}원</p>
 				{#if risk.ratio!==null}<p>담보 비율 {risk.ratio.toFixed(1)}% · 순자산 {won(risk.equity)}원</p>{/if}
 				{#if !listing.coin}
-					<button class="buy" disabled={finished || paused || !economy.open || !!risk.frozenThrough || !!market.regulation.mode || market.regulation.creditBlocked || market.sidecar?.side==='buy' || risk.liquidating || !available}
+					<button class="buy" disabled={finished || blocked || !economy.open || !!risk.frozenThrough || !!market.regulation.mode || market.regulation.creditBlocked || market.sidecar?.side==='buy' || risk.liquidating || !available}
 						onclick={()=>submit('buy','margin')}>시장가 미수 매수 · {quantity ?? 0}주</button>
 				{/if}
 			</details>
@@ -717,7 +1054,7 @@
 			<h2>{listing.name} 미체결 {account.orders.length}건</h2>
 			{#each account.orders as order}
 				<p>{order.side==='buy'?'매수':'매도'} {order.price ? won(order.price)+'원' : '시장가'} × {order.remaining}{unit}
-					<button disabled={paused} onclick={()=>cancel(order.id)}>취소</button></p>
+					<button disabled={blocked} onclick={()=>cancel(order.id)}>취소</button></p>
 			{/each}
 			{/if}
 			</div>
@@ -755,12 +1092,29 @@
 			</div>
 		</section>
 	</div>
-	<p>경기 시드 {seed} · 한 계절 {time(total)} · 모의 거래 전용 · 새로고침 시 초기화</p>
+	<p>{role==='solo'?'경기 시드 '+seed:'멀티플레이'} · 한 계절 {time(total)} · 모의 거래 전용 · 새로고침 시 초기화</p>
 	</div>
 	{/if}
 </main>
 
 <style>
+	.network{margin:12px auto;padding:14px;border:1px solid var(--border);border-radius:14px;background:var(--panel)}
+	.network.lobby{max-width:680px;margin:6vh auto;padding:clamp(16px,4vw,32px)}
+	.lobby h1{font-size:24px;margin:0 0 18px}
+	.lobby h1 small{font-size:16px}
+	.lobby .sell{width:100%;margin-top:18px;font-weight:700}
+	.lobby .roster{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin:16px 0}
+	.roster span{padding:10px;background:var(--control);border-radius:8px;overflow-wrap:anywhere}
+	.inviteContent{display:grid;grid-template-columns:minmax(0,1fr);justify-items:center;gap:8px;text-align:center;margin:14px 0}
+	.inviteContent .qrCopy{width:min(100%,280px);padding:0;border:0;background:white;cursor:copy}
+	.qrCopy img{display:block;width:100%;height:auto}
+	.inviteContent a{max-width:100%;user-select:all}
+	.network a{display:block;overflow-wrap:anywhere;color:var(--accent);font-size:13px;margin:6px 0}
+	.network p{margin:8px 0;overflow-wrap:anywhere}
+	.network summary{cursor:pointer}
+	.roomHead{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:6px}
+	.roomHead strong{margin-right:auto}
+	.pauseBanner{position:fixed;z-index:90;top:42%;left:50%;transform:translateX(-50%);padding:18px;border-radius:12px;color:var(--accent);background:var(--panel);border:2px solid currentColor;box-shadow:0 0 0 100vmax #0005;text-align:center;pointer-events:none}
 	.session{border:1px solid var(--border);border-radius:14px;padding:14px;margin-bottom:14px;background:var(--panel)}
 	.session .pair{flex-wrap:wrap;font-size:14px;font-variant-numeric:tabular-nums}
 	.session .pair strong:last-child,.current{color:var(--accent)}

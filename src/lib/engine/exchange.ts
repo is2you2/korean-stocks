@@ -66,6 +66,20 @@ export class Exchange {
 	private receipts = new Map<string, Map<string, Receipt>>();
 	private book = { buy: new Queue('buy'), sell: new Queue('sell') };
 	private sequence = 0;
+	private traders=new Set(['player']);
+
+	addTrader(owner:string,wallet:Wallet){
+		if(this.accounts.has(owner))throw Error('Duplicate trader');
+		this.traders.add(owner);
+		this.accounts.set(owner,{wallet,shares:0,averagePrice:0,reservedShares:0});
+		this.receipts.set(owner,new Map());
+	}
+	// Keep the inactive balance in the ledger, never recycle it into another player.
+	retireTrader(owner:string){
+		this.traders.delete(owner);
+		this.receipts.delete(owner);
+	}
+
 	private parked = new Map<number, Order>();
 	private lastPrice: number | null = null;
 
@@ -115,12 +129,12 @@ export class Exchange {
 		return { ...balance.wallet, averagePrice: balance.averagePrice, shares: balance.shares, reservedShares: balance.reservedShares, orders };
 	}
 
-	quote(auction=false) {
+	quote(auction=false, excludePlayers=false) {
 		const orders = auction ? [...this.parked.values()].filter(o=>o.auction) : null;
 		const levels = (side:Side) => {
 			const totals = new Map<number, number>();
 			for (const o of orders ?? this.book[side]) {
-				if (o.side===side && o.price) totals.set(o.price,(totals.get(o.price) ?? 0)+o.remaining);
+				if ((!excludePlayers || !this.traders.has(o.owner)) && o.side===side && o.price) totals.set(o.price,(totals.get(o.price) ?? 0)+o.remaining);
 			}
 			return Array.from(totals, ([price, quantity]) => ({ price, quantity }))
 				.sort((a,b)=>side==='buy'?b.price-a.price:a.price-b.price);
@@ -221,7 +235,7 @@ export class Exchange {
 		}
 		const cancelled:number[]=[];
 		for (const o of orders) {
-			if (!o.remaining || (!o.wasResting && o.owner!=='player')) continue;
+			if (!o.remaining || (!o.wasResting && !this.traders.has(o.owner))) continue;
 			if (!o.price) cancelled.push(o.id);
 			else {
 				this.reserve(o,o.remaining);
@@ -278,12 +292,12 @@ export class Exchange {
 	}
 
 	// Release only this order's reservation and retain its journal ID for fills.
-	convertAtClose(id:number):Receipt {
-		const order=this.account('player').orders.find(o=>o.id===id);
+	convertAtClose(id:number,owner='player'):Receipt {
+		const order=this.account(owner).orders.find(o=>o.id===id);
 		if(!order || this.parked.has(id)) return reject('전환할 지정가 주문이 없습니다.');
-		this.execute('player',{type:'cancel',requestId:'close',orderId:id});
-		const {cash,reservedCash}=this.balance('player');
-		return this.execute('player',{type:'market',requestId:'close',side:order.side,
+		this.execute(owner,{type:'cancel',requestId:'close',orderId:id});
+		const {cash,reservedCash}=this.balance(owner);
+		return this.execute(owner,{type:'market',requestId:'close',side:order.side,
 			quantity:order.remaining,maxSpend:cash-reservedCash},false,id);
 	}
 
