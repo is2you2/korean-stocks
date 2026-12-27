@@ -132,10 +132,18 @@
 		try { localStorage.setItem(favoriteKey(id), String(added)); }
 		catch { message = '관심 종목은 이번 세션에서만 유지됩니다.'; }
 	}
+	let holdings = $derived(quotes.flatMap(({price,position},i) => {
+		if (!position.shares) return [];
+		const {shares,averagePrice,reservedShares} = position;
+		return [{i,price,shares,averagePrice,available:shares-reservedShares,
+			value:price*shares,profit:(price-averagePrice)*shares,rate:(price/averagePrice-1)*100}];
+	}));
+	let watchIds = $derived(favorites.length ? favorites : holdings.map(({i})=>listings[i].id));
+	let showingHoldings = $derived(!favorites.length && watchIds.length>0);
 	let results = $derived(listings.map((item,i)=>({...item,i})).filter(item => {
 		const position = quotes[item.i].position;
 		return (!sector || item.sector===sector) && item.name.includes(query.trim()) && (filter==='전체' || filter===item.sector ||
-			(filter==='관심' && favorites.includes(item.id)) || (filter==='보유' && position.shares>0) ||
+			(filter==='관심' && watchIds.includes(item.id)) || (filter==='보유' && position.shares>0) ||
 			(filter==='미체결' && position.orders.length>0));
 	}));
 
@@ -144,7 +152,7 @@
 		const rows = listings.map((item,i)=>({
 			...item,i,price:quotes[i].price,volume:quotes[i].volume,
 			change:(quotes[i].price/item.opening-1)*100
-		})).filter(item=>(!onlyFavorites || favorites.includes(item.id)) &&
+		})).filter(item=>(!onlyFavorites || watchIds.includes(item.id)) &&
 			(!watchSector || watchSector===item.sector) && item.name.includes(watchQuery.trim()));
 		if (sortBy==='상승률순') rows.sort((a,b)=>b.change-a.change);
 		if (sortBy==='하락률순') rows.sort((a,b)=>a.change-b.change);
@@ -164,12 +172,6 @@
 		chartPanel?.scrollIntoView({block:'center'});
 	}
 	let reviewingSale = $state(false);
-	let holdings = $derived(quotes.flatMap(({price,position},i) => {
-		if (!position.shares) return [];
-		const {shares,averagePrice,reservedShares} = position;
-		return [{i,price,shares,averagePrice,available:shares-reservedShares,
-			value:price*shares,profit:(price-averagePrice)*shares,rate:(price/averagePrice-1)*100}];
-	}));
 	const signed = (n:number) => (n>0?'+':'')+won(n);
 	function chartFor(id: string) {
 		const i = listings.findIndex(item=>item.id===id);
@@ -507,6 +509,7 @@
 			<option value="">모든 산업군</option>
 			{#each sectors as name}<option>{name}</option>{/each}
 		</select>
+		{#if filter==='관심' && showingHoldings}<small>관심 종목이 없어 보유 종목을 표시합니다.</small>{/if}
 		<p>{results.length}종목 · 현재가 · 직전 종가 대비 등락률</p>
 		{#each results as item (item.id)}
 			{@const quote = quotes[item.i]}
@@ -711,6 +714,7 @@
 						{#each ['기본순','상승률순','하락률순','거래량순'] as sort}<option>{sort}</option>{/each}
 					</select>
 				</div>
+				{#if onlyFavorites && showingHoldings}<small>관심 종목이 없어 보유 종목을 표시합니다.</small>{/if}
 				<p>{watchRows.length}종목 · 직전 종가 대비 · 세션 거래량</p>
 				{#key [watchQuery,watchSector,onlyFavorites,sortBy].join(':')}
 					<div class="watchlist">
@@ -722,7 +726,7 @@
 								<span class:up={item.change>0} class:down={item.change<0}>{item.change>0?'+':''}{item.change.toFixed(2)}%</span>
 							</button>
 						{:else}
-							<p>{onlyFavorites && !favorites.length?'종목명 옆 ☆ 버튼으로 추가하세요.':'조건에 맞는 종목이 없습니다.'}</p>
+							<p>{onlyFavorites && !watchIds.length?'종목명 옆 ☆ 버튼으로 추가하세요.':'조건에 맞는 종목이 없습니다.'}</p>
 						{/each}
 					</div>
 				{/key}
