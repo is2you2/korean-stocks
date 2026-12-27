@@ -353,7 +353,8 @@ export class Simulation {
 			options={...options,note:'시간외 종가'};
 		}
 		const park = !this.open || conditional;
-		const receipt = this.exchange.dispatch('player', command, park, this.sessionMode && !this.open && !conditional);
+		const auction=this.sessionMode && !this.open && !conditional;
+		const receipt = this.exchange.dispatch('player', command, park, auction, this.closePrice);
 		this.responses.set(command.requestId,receipt);
 		if (receipt.trades.length) this.activity=Math.min(.15,this.activity+.05);
 		if (receipt.status !== 'rejected' && receipt.orderId !== undefined) {

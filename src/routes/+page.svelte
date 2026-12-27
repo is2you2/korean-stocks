@@ -618,6 +618,7 @@
 			<h2 class="desktop">내 계좌</h2>
 			<p class="desktop">현금 <strong>{won(account.cash)}원</strong></p>
 			<p>주문 가능 <strong>{won(available)}원</strong></p>
+			{#if account.reservedCash}<small>전체 매수 예약금 {won(account.reservedCash)}원</small>{/if}
 			<p>보유 {account.shares}{unit} · 매도 가능 {sellable}{unit}</p>
 			{#if reviewingSale}
 				<div class="pair desktop review" bind:this={sellPanel}>
@@ -656,8 +657,8 @@
 			{#if atClose}
 				<small class="explain">정규장 마감 시 잔량을 시장가로 전환합니다. 지정가보다 불리하게 체결될 수 있으며 매수는 가용 현금까지 사용합니다.</small>
 			{/if}
-			{#if closing}
-				<p>개장 예약 · 시장가 매수는 가용 현금 전액을 한도로 예약합니다.</p>
+			{#if closing && !limit}
+				<small class="explain">시장가 매수 예약금은 직전 종가 × 수량입니다. 시가가 높으면 주문 가능 금액 내에서 추가 사용하며 부족한 잔량은 취소됩니다.</small>
 			{/if}
 			{#if limit && !atClose && !invalid}
 				<small class="explain">매수는 지정가 이하, 매도는 지정가 이상에서 체결됩니다. 미체결 잔량은 {closing?'다음 정규장':'정규장'} 마감 시 만료됩니다.</small>
@@ -668,6 +669,9 @@
 				<input id="quantity" type="number" min="1" bind:value={quantity}/>
 				<button disabled={finished || paused || !sellable} onclick={()=>{quantity=sellable;side='sell'}}>매도 전량 선택</button>
 			</div>
+			{#if closing && !limit && Number.isSafeInteger(quantity) && quantity>0 && Number.isSafeInteger(market.closePrice*quantity)}
+				<small class="explain">매수 시 예약금 {won(market.closePrice*quantity)}원</small>
+			{/if}
 			<div class="mobile">
 				<button class:buy={side==='buy'} class:sell={side==='sell'}
 					disabled={finished || paused || risk.liquidating || market.sidecar?.side===side || invalid || !Number.isSafeInteger(quantity) || quantity<1 || (side==='sell' && quantity>sellable)}

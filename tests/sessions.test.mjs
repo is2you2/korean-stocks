@@ -221,3 +221,34 @@ test('preview history is independent of clock settings and ends at the opening r
 		if(i===1)assert.ok(bars.filter(b=>b.open!==b.close).length>20);
 	}
 });
+
+test('pre-open market buys reserve only their estimate and rejected orders leave cash unchanged',()=>{
+	const g=createSessionGame(42,short);
+	const sim=g.instruments[1].sim;
+	const other=g.instruments[0].sim;
+	const price=sim.snapshot().closePrice;
+	const buy={type:'market',side:'buy',quantity:1,maxSpend:5_000_000,requestId:'one'};
+	const order=sim.order(buy);
+	assert.equal(other.snapshot().player.reservedCash,price);
+	for(const quantity of [0,999999]){
+		const result=other.order({...buy,quantity,maxSpend:5_000_000-price,requestId:'bad'+quantity});
+		assert.equal(result.status,'rejected');
+		assert.equal(sim.snapshot().player.reservedCash,price);
+	}
+	sim.order({type:'cancel',orderId:order.orderId,requestId:'cancel'});
+	assert.equal(other.snapshot().player.reservedCash,0);
+});
+
+test('opening market buys share only unreserved cash when the price rises',()=>{
+	const x=new Exchange({player:{cash:250,shares:0},retail:{cash:0,shares:10}});
+	x.dispatchAgent('retail',limit('ask','sell',120,5),true);
+	for(const maxSpend of [250,150]){
+		x.dispatch('player',{requestId:String(maxSpend),type:'market',side:'buy',quantity:1,maxSpend},true,true,100);
+	}
+	x.dispatch('player',limit('other','buy',30),true,true);
+	assert.deepEqual(x.indicative(100),{price:120,volume:1});
+	x.clearAuction(100);
+	assert.equal(x.account('player').shares,1);
+	assert.equal(x.account('player').cash,130);
+	assert.equal(x.account('player').reservedCash,30);
+});

@@ -13,7 +13,7 @@ export type Command = { requestId: string } & (
 type Balance = { cash: number; shares: number };
 export type Wallet = { cash: number; reservedCash: number };
 type Account = { wallet: Wallet; averagePrice: number; shares: number; reservedShares: number };
-type Order = { auction?: boolean; cap?: number; id: number; owner: string; side: Side; price: number; remaining: number };
+type Order = { auction?: boolean; cap?: number; maxSpend?: number; id: number; owner: string; side: Side; price: number; remaining: number };
 export type Trade = { price: number; quantity: number; buyOrderId: number; sellOrderId: number };
 export type Receipt = Readonly<{
 	status: 'filled' | 'open' | 'cancelled' | 'rejected';
@@ -138,15 +138,33 @@ export class Exchange {
 		}
 	}
 
+	// Compute the same affordable quantities for price discovery and settlement.
+	// Market orders share only unreserved cash, in arrival order.
+	private marketQuantities(orders:Order[],price:number) {
+		const free=new Map<Wallet,number>();
+		const quantities=new Map<number,number>();
+		for(const order of orders){
+			if(order.cap===undefined)continue;
+			const {wallet}=this.accounts.get(order.owner)!;
+			const extra=free.get(wallet)??(wallet.cash-wallet.reservedCash);
+			const budget=Math.min(order.maxSpend??order.cap,order.cap+extra);
+			const quantity=Math.min(order.remaining,Math.floor(budget/price));
+			quantities.set(order.id,quantity);
+			free.set(wallet,extra-Math.max(0,quantity*price-order.cap));
+		}
+		return quantities;
+	}
+
 	indicative(reference:number) {
 		const orders = [...this.parked.values()].filter(o=>o.auction);
 		const prices = new Set([reference,...orders.map(o=>o.price).filter(Boolean)]);
 		let price=reference, volume=0, imbalance=Infinity;
 		for (const candidate of prices) {
+			const quantities=this.marketQuantities(orders,candidate);
 			let buys=0,sells=0;
 			for (const o of orders) {
 				if (o.side==='buy' && (!o.price || o.price>=candidate))
-					buys+=Math.min(o.remaining,Math.floor((o.cap??Infinity)/candidate));
+					buys+=quantities.get(o.id)??o.remaining;
 				if (o.side==='sell' && o.price<=candidate) sells+=o.remaining;
 			}
 			const matched=Math.min(buys,sells), gap=Math.abs(buys-sells);
@@ -164,6 +182,7 @@ export class Exchange {
 		const {price}=this.indicative(reference);
 		const orders=[...this.parked.values()].filter(o=>o.auction);
 		const trades:Trade[]=[];
+		const quantities=this.marketQuantities(orders,price??reference);
 		for (const o of orders) {
 			this.parked.delete(o.id);
 			this.reserve(o,-o.remaining);
@@ -175,7 +194,7 @@ export class Exchange {
 				.sort((a,b)=>a.price-b.price||a.id-b.id);
 			let j=0;
 			for (const buy of buys) {
-				let budget=Math.floor((buy.cap??Infinity)/price);
+				let budget=quantities.get(buy.id)??buy.remaining;
 				while (buy.remaining && budget && j<sells.length) {
 					const sell=sells[j];
 					const quantity=Math.min(buy.remaining,sell.remaining,budget);
@@ -217,13 +236,13 @@ export class Exchange {
 		return this.execute(owner, command, auction, undefined, auction);
 	}
 
-	dispatch(owner: string, command: Command, park = false, auction = false): Receipt {
+	dispatch(owner: string, command: Command, park = false, auction = false, reference?:number): Receipt {
 		const history = this.receipts.get(owner);
 		if (!history || typeof command?.requestId !== 'string' || !command.requestId.trim())
 			return reject('잘못된 계정 또는 요청 번호');
 		const prior = history.get(command.requestId);
 		if (prior) return prior;
-		const result = this.execute(owner, command, park || auction, undefined, auction);
+		const result = this.execute(owner, command, park || auction, undefined, auction, reference);
 		for (const trade of result.trades) Object.freeze(trade);
 		Object.freeze(result.trades);
 		history.set(command.requestId, Object.freeze(result));
@@ -256,7 +275,7 @@ export class Exchange {
 			quantity:order.remaining,maxSpend:cash-reservedCash},false,id);
 	}
 
-	private execute(owner: string, c: Command, park = false, existingId?: number, auction = false): Receipt {
+	private execute(owner: string, c: Command, park = false, existingId?: number, auction = false, reference?:number): Receipt {
 		if (c.type === 'cancel') {
 			const parked = this.parked.get(c.orderId);
 			if (parked && parked.owner === owner) {
@@ -293,13 +312,16 @@ export class Exchange {
 
 		const id = existingId ?? ++this.sequence;
 		if (park) {
-			// A market buy reserves a spending cap, not quantity times the cap.
-			const capped = buying && limit === undefined;
+			let cap:number|undefined;
+			if(buying && limit===undefined){
+				cap=auction && reference!==undefined ? reference*quantity : budget;
+				if(!positive(cap) || cap>budget)return reject('주문 가능 금액 부족');
+			}
 			if (auction) for (const o of this.parked.values()) {
 				if (o.auction && o.owner===owner && o.side!==side &&
 					(!limit || !o.price || (buying ? limit>=o.price : limit<=o.price))) return reject('반대편 개장 예약과 자기 체결 위험');
 			}
-			const order = {id,owner,side,auction,price:limit ?? 0,remaining:quantity,cap:capped ? budget : undefined};
+			const order = {id,owner,side,auction,price:limit ?? 0,remaining:quantity,cap,maxSpend:budget};
 			this.parked.set(id,order);
 			this.reserve(order,quantity);
 			return {status:'open', orderId:id, remaining:quantity, trades:[]};
