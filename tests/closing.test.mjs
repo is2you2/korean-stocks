@@ -57,24 +57,57 @@ test('unfilled conditional sales use closing bids, ordinary fills do not repeat'
 	assert.deepEqual(sim.orderHistory().map(o=>o.filled),[3,2]);
 });
 
-test('sidecar requires three distinct trade ticks, expires and forgets stale prices',()=>{
+function shock(sc,start,price=106,quantity=100){
+	for(let i=0;i<5;i++)sc.observe(start+i,i===4?price:100,quantity);
+}
+
+test('sidecar requires five distinct active ticks, a 6% move and unusual volume',()=>{
 	const sc=new Sidecar();
-	sc.observe(1,100);
-	sc.observe(2,102);
-	sc.observe(2,104);
-	assert.equal(sc.at(2),null);
-	sc.observe(3,103);
-	assert.deepEqual(sc.at(3),{side:'buy',remaining:85});
-	assert.equal(sc.at(427),null);
-	sc.observe(427,100);
-	sc.observe(478,97);
-	sc.observe(479,96);
-	assert.equal(sc.at(479),null);
-	sc.observe(480,90);
-	assert.equal(sc.at(480).side,'sell');
+	sc.reset(0,1200,true,1);
+	shock(sc,1,106,1);
+	assert.equal(sc.at(5),null);
+	assert.equal(sc.status(5).mode,'VI');
+	sc.reset();
+	sc.observe(1,100,100);
+	for(let i=52;i<=54;i++)sc.observe(i,100,100);
+	sc.observe(54,101,100);
+	sc.observe(55,106,100);
+	assert.equal(sc.at(55),null);
+	sc.reset();
+	shock(sc,1,103);
+	assert.equal(sc.status(5).level,null);
+	sc.reset();
+	shock(sc,1,104);
+	assert.equal(sc.status(5).level,'투자주의');
+	assert.equal(sc.at(5),null);
+});
+
+test('sidecar requires triple normal volume with a 15-share minimum',()=>{
+	for(const [rate,quantity,expected] of [[1,29,false],[1,30,true],[0,2,false],[0,3,true]]){
+		const sc=new Sidecar();
+		sc.reset(0,1200,true,rate);
+		shock(sc,1,106,quantity);
+		assert.equal(!!sc.at(5),expected);
+	}
+});
+
+test('VI pauses the sidecar clock without triggering another VI on the same move',()=>{
+	const sc=new Sidecar();
+	shock(sc,1,105);
+	assert.equal(sc.status(5).mode,'VI');
+	assert.equal(sc.at(5),null);
+	sc.observe(80,106,100);
+	assert.deepEqual(sc.at(80),{side:'buy',remaining:85});
+	assert.equal(sc.status(80).mode,null);
+	assert.equal(sc.at(504),null);
+	shock(sc,700,94);
+	assert.equal(sc.at(704),null);
+	sc.reset();
+	shock(sc,1,94);
+	assert.equal(sc.at(5).side,'sell');
 });
 test('new orders are blocked only for the overheated direction and instrument',()=>{
-	const g=createSessionGame(42);
+	const g=createSessionGame(18);
 	const seen=new Set();
 	for(let i=0;i<1350 && seen.size<2;i++){
 		g.step();
@@ -115,12 +148,13 @@ test('regular close releases unsold shares and coin cash without carrying limits
 test('sidecar scales with regular hours and ends no later than the closing tick',()=>{
 	const sc=new Sidecar();
 	sc.reset(0,850,true);
-	sc.observe(1,100); sc.observe(2,101); sc.observe(3,103);
-	assert.equal(sc.at(3).remaining,60);
-	assert.equal(sc.status(3).level,'투자주의');
-	assert.equal(sc.status(153).level,null);
-	assert.equal(sc.at(303),null);
-	sc.observe(840,100); sc.observe(841,101); sc.observe(842,97);
+	shock(sc,1);
+	assert.equal(sc.at(5).remaining,60);
+	assert.equal(sc.status(5).level,'투자주의');
+	assert.equal(sc.status(155).level,null);
+	assert.equal(sc.at(305),null);
+	sc.reset(0,850,true);
+	shock(sc,838,94);
 	assert.equal(sc.at(842).remaining,2);
 	assert.equal(sc.at(850),null);
 });
@@ -128,14 +162,14 @@ test('sidecar scales with regular hours and ends no later than the closing tick'
 test('escalation continues during sidecar and warning outlasts the VI auction',()=>{
 	const sc=new Sidecar();
 	sc.reset(0,1200,true);
-	sc.observe(1,100); sc.observe(2,101); sc.observe(3,103);
-	sc.observe(4,107);
+	shock(sc,0,108);
+	assert.equal(sc.at(4).side,'buy');
 	assert.equal(sc.status(4).mode,'VI');
 	assert.equal(sc.status(79).mode,null);
 	assert.equal(sc.status(79).level,'투자경고');
 	assert.equal(sc.status(79).creditBlocked,true);
 	assert.equal(sc.status(304).creditBlocked,false);
-	sc.observe(310,100); sc.observe(311,101); sc.observe(312,86);
+	sc.observe(310,100,1); sc.observe(311,101,1); sc.observe(312,85,1);
 	assert.equal(sc.status(312).mode,'거래정지');
 	assert.equal(sc.status(437).mode,null);
 	assert.equal(sc.status(1199).level,'투자위험');

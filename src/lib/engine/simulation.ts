@@ -179,6 +179,7 @@ export class Simulation {
 	private lastBook?:ReturnType<Exchange['quote']>;
 
 	private regularTicks=1200;
+	private volumePerTick=0;
 	private vi=false;
 	get regulation(){return this.sidecar.status(this.tick)}
 
@@ -200,6 +201,7 @@ export class Simulation {
 	}
 
 	beginPre(signal:MarketSignal,regularTicks=1200) {
+		if(!this.sessionMode)this.volumePerTick=this.volume/Math.max(1,this.tick);
 		this.regularTicks=regularTicks;
 		this.sessionMode=true;
 		this.volume=0;
@@ -219,9 +221,10 @@ export class Simulation {
 		this.phase=time.phase;
 		if (this.phase==='장중') {
 			this.open=true;
-			this.sidecar.reset(this.tick,this.regularTicks,true);
+			this.sidecar.reset(this.tick,this.regularTicks,true,this.volumePerTick);
 			this.settleAuction(false);
 		} else if (this.phase==='시간외') {
+			this.volumePerTick=this.volume/this.regularTicks;
 			this.lastBook=this.exchange.quote();
 			this.cancelOrders('장 마감 만료');
 			this.closePrice=this.exchange.price ?? this.config.reference;
@@ -334,7 +337,7 @@ export class Simulation {
 			this.history.trade(price,quantity);
 		}
 		if (trades.length && this.sessionMode && !this.coin && this.phase==='장중') {
-			this.sidecar.observe(this.tick,trades[trades.length-1].price);
+			this.sidecar.observe(this.tick,trades[trades.length-1].price,trades.reduce((sum,t)=>sum+t.quantity,0));
 			if(!this.vi && this.regulation.mode==='VI'){
 				this.exchange.beginVolatilityAuction();
 				this.vi=true;
